@@ -1,0 +1,43 @@
+server:
+  port: 8081
+
+spring:
+  application:
+    name: email-consumer-service
+  
+  kafka:
+    bootstrap-servers: localhost:9092
+    consumer:
+      group-id: email-consumer-group
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+
+kafka:
+  topic:
+    email-notification-events: email-notification-events
+    dlq: email-notification-events-dlq
+
+# Email configuration
+email:
+  sender:
+    type: file  # Options: file, smtp
+  file:
+    output-dir: ./emails-output
+
+# Logging
+logging:
+  level:
+    com.emailservice.consumer: INFO
+    org.apache.kafka: WARN
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss} [%thread] %-5level %logger{36} - %msg%n"
+
+# Management endpoints
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
