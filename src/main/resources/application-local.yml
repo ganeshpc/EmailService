@@ -1,0 +1,16 @@
+# Profile used on a developer machine against docker-compose.yml.
+# Start the stack first, then: ./mvnw spring-boot:run -Dspring-boot.run.profiles=local
+spring:
+  kafka:
+    bootstrap-servers: localhost:9092
+  datasource:
+    url: jdbc:postgresql://localhost:5432/emailservice
+    username: emailservice
+    password: emailservice
+
+email-service:
+  smtp:
+    host: localhost
+    port: 1025
+    transport: SMTP
+    from-address: notification@companyname.com

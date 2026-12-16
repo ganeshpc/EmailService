@@ -1,0 +1,56 @@
+# Shared settings. Defaults match the design's "Limits and defaults" table and the
+# local docker-compose stack, so `local` mostly repeats them on purpose.
+spring:
+  application:
+    name: email-service
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      group-id: email-service
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+    listener:
+      ack-mode: manual_immediate
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/emailservice}
+    username: ${DB_USER:emailservice}
+    password: ${DB_PASSWORD:emailservice}
+  flyway:
+    enabled: true
+
+email-service:
+  topics:
+    normal: email.events.normal
+    high: email.events.high
+    retry-30s: email.retry.30s
+    retry-5m: email.retry.5m
+    retry-1h: email.retry.1h
+    dlt: email.dlt
+  limits:
+    # 500 KB, counted in bytes. 500 * 1024, not 500,000.
+    max-body-bytes: 512000
+    max-recipients: 50
+    # 10 MB per file (also the schema maximum) and 20 MB per email.
+    max-attachment-bytes: 10485760
+    max-attachments-total-bytes: 20971520
+  smtp:
+    host: localhost
+    port: 1025
+    username: ""
+    password: ""
+    # Plain SMTP. Mailpit and GreenMail do not speak TLS. Set SMTP_TLS or SMTPS for a real server.
+    transport: SMTP
+    from-address: notification@companyname.com
+    # 20 connections in total, split across the planned 4 instances. Slice 3 wires the split.
+    pool-max-size: 5
+    connect-timeout: 5s
+    read-timeout: 10s
+    pool-claim-timeout: 10s
+    # Idle pooled connections are closed so a server that drops idle sockets does not leave dead ones behind.
+    pool-idle-timeout: 60s
