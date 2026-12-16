@@ -2,7 +2,7 @@
 
 Other services publish an email event to Kafka. This service validates it, sends it through the company mail server, and records whether the send worked. Publishers own consent and unsubscribes. This service does not look up users.
 
-This repository is slice 1 of the design in `docs/design.md`: full-content mail on the normal topic, with dedupe and a status row. Template rendering, attachments, retries, the status API, rate limiting, tracing and the high-priority consumer are not built yet. The project layout and the local stack already have a place for them.
+This repository is slices 1 and 2 of the design in `docs/design.md`: full-content mail on the normal topic, with dedupe, a status row, and failure handling (retry topics and a dead letter topic). Template rendering, attachments, the circuit breaker, the rate limiter, the status API, tracing and the high-priority consumer are not built yet. The project layout and the local stack already have a place for them.
 
 ## Architecture
 
@@ -24,7 +24,7 @@ For one event the consumer:
 4. Marks the row `SENT` only after the mail server accepts it.
 5. Commits the Kafka offset only after that update.
 
-An event that fails validation, or that uses template mode or attachments, is marked `FAILED` with a reason. No mail is sent. The dead-letter topic is created locally but nothing publishes to it yet.
+An event that fails validation, or that uses template mode or attachments, is marked `FAILED` with a reason and published to the dead letter topic. No mail is sent.
 
 ### Dedupe, in plain words
 
@@ -37,9 +37,61 @@ You will not get a second email after a success or a permanent failure has been 
 
 The design's processing section says "skip if already seen." That would also skip a `PENDING` row left by a crash. This slice continues a `PENDING` row, because that is the case the crash leaves behind.
 
-Kafka offsets are committed by hand, and only after the status row is `SENT` or `FAILED` (or was already one of those). A send that throws leaves the row `PENDING` and does not commit, so Kafka delivers the event again. Sorting that failure into a retry topic or the dead-letter topic is the next slice. Until then, a mail server that rejects one address will be retried until it stops rejecting it.
+Kafka offsets are committed by hand, and only after the status row is durable and any retry or dead-letter publish has been acknowledged by the broker. A database outage or a failed publish does not commit and does not dead-letter the event: the error handler waits and Kafka delivers it again. See [Failures and retries](#failures-and-retries).
 
 Logs never include the body or the recipient list. An address that has to appear in a log line is masked (`g***@example.com`).
+
+## Failures and retries
+
+SMTP reply codes have three digits. A code starting with 4 means the server refused the message for now and it is worth trying again (the mailbox is busy, or the server asked us to come back later). A code starting with 5 means the server rejected the message and will reject the same message again (no such recipient, or a policy refusal). Connection failures and timeouts are treated like a 4xx: the message never reached a decision. Validation failures, a rejected recipient, an oversized attachment, and template errors are permanent.
+
+```mermaid
+flowchart LR
+  main["email.events.normal or email.events.high"]
+  r30[email.retry.30s]
+  r5[email.retry.5m]
+  r1[email.retry.1h]
+  dlt[email.dlt]
+  main -->|"temporary, or unknown under the cap"| r30
+  r30 -->|"after the delay, back to the priority's main topic"| main
+  main -->|"fails again"| r5
+  r5 --> main
+  main -->|"fails again"| r1
+  r1 --> main
+  main -->|"permanent, or retries used up"| dlt
+```
+
+Kafka has no delay, so each wait is its own topic. The retry consumer does not sleep. Sleeping would block every later event on that partition, and a one-hour sleep is longer than Kafka allows between polls. It pauses only that partition until the due time in the header, then republishes the original JSON to the main topic that matches the event's priority (`high` goes to `email.events.high`, anything else to `email.events.normal`). The body is not modified. Attempt count, due time, reason, classification and the original topic travel in headers.
+
+Jitter spreads each delay by ±20% so a burst of failures does not retry in the same instant. The delays and the jitter ratio are configuration, so tests use short delays. Unknown failures use the same topics, but only up to `max-unknown-attempts` (default 3).
+
+The dead letter topic is for the team to inspect and replay. Nothing consumes it. A row is `FAILED` when there was an id to store. An event with no usable id is still published there, with no status row, so it does not block the partition. Replay is a new publish of the same value to the main topic.
+
+A crash after the broker has the retry or dead-letter record and before the offset commit can publish a second copy. That is visible. The service does not drop the event, and it does not dead-letter an event when the database or Kafka publish failed.
+
+The circuit breaker is not built yet. Each send failure is classified with a flag, `circuitBreakerSignal`, that slice 3 will count. When every send is failing, that slice pauses the listener and leaves events on the main topic. One bad address does not raise the flag.
+
+Headers:
+
+| Header | Meaning |
+| --- | --- |
+| `email-attempt` | Retry-topic publishes already done. `1` on the first retry topic. `3` on a dead letter after all three retries. `0` when the first failure was permanent. |
+| `email-due-at` | Epoch millis when the retry consumer may republish. Only on a retry topic. |
+| `email-failure-reason` | Why it failed. Addresses are masked. |
+| `email-failure-bucket` | `TEMPORARY`, `PERMANENT`, or `UNKNOWN`. |
+| `email-failure-kind` | Which row of the classification table matched, such as `SMTP_4XX` or `REJECTED_RECIPIENT`. |
+| `email-smtp-reply` | The SMTP reply code, omitted when there was none. |
+| `email-original-topic` | The main topic the publisher used. |
+| `email-dead-lettered-at` | Epoch millis. Only on the dead letter topic. |
+
+To print dead-letter or retry records locally, including headers:
+
+```bash
+scripts/read-topic email.retry.30s
+scripts/read-topic email.dlt
+```
+
+Retry settings live under `email-service.retry` in `application.yml`. Defaults: `delay-30s` 30 seconds, `delay-5m` 5 minutes, `delay-1h` 1 hour, `jitter-ratio` 0.2, `max-unknown-attempts` 3.
 
 ## Local setup
 
@@ -102,7 +154,7 @@ Topic partition counts, set for a laptop and matching the design's shape: `email
 
 ## Tests
 
-Tests start their own Kafka and Postgres with Testcontainers, and an in-process GreenMail SMTP server. Docker must be running. The compose stack must not be.
+Tests start their own Kafka and Postgres with Testcontainers. Delivery tests use GreenMail. Failure tests use a small in-process SMTP server that can reply with a chosen code. Docker must be running. The compose stack must not be.
 
 ```bash
 ./mvnw verify
@@ -114,6 +166,7 @@ Tests start their own Kafka and Postgres with Testcontainers, and an in-process 
 src/main/java/com/company/emailservice/
   config/          typed settings, Kafka commits, SMTP pool
   event/           schema validation, code rules, HTML sanitizing
+  failure/         classification, retry topics, dead letter topic
   status/          send_status row and the dedupe insert
   send/            Simple Java Mail
   consumer/        normal-topic listener and the per-event flow
@@ -122,6 +175,7 @@ src/main/resources/db/migration/   Flyway. Templates table comes with the templa
 src/test/java/                     Testcontainers and GreenMail
 docker-compose.yml                 Kafka, Postgres, Mailpit, LocalStack, Jaeger, Prometheus, Grafana
 scripts/publish                    send one event file
+scripts/read-topic                 print a topic, including headers
 scripts/create-topics.sh           the six topics, used by compose
 samples/                           a valid full-content event and an invalid one
 ```
@@ -130,6 +184,6 @@ Packages are by feature, not by layer. The base package is `com.company.emailser
 
 ## Configuration
 
-Topic names, limits, timeouts and SMTP settings are `email-service.*` in `application.yml`. Defaults match the design table. The `local` profile points at the compose ports on localhost.
+Topic names, limits, timeouts, SMTP settings and retry delays are `email-service.*` in `application.yml`. Defaults match the design table. The `local` profile points at the compose ports on localhost. The producer uses `acks=all` and idempotence, and gives up a metadata wait after 10 seconds so a down broker redelivers the event instead of pinning the listener.
 
 The HTML body limit is 500 KB measured as 512000 bytes (`500 * 1024`). Connect timeout defaults to 5 seconds and read timeout to 10 seconds; the design requires the timeouts and does not pick the numbers. The pool maximum defaults to 5 connections, the 20-connection server cap split across the planned 4 instances.

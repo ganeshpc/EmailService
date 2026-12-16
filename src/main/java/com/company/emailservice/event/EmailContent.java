@@ -20,6 +20,7 @@ import java.util.List;
  * @param subject subject line
  * @param bodyHtml HTML body before sanitizing
  * @param bodyText optional plain-text part
+ * @param priority {@code high} or {@code normal}; a missing field was stored as {@code normal}
  */
 public record EmailContent(
         String eventId,
@@ -31,4 +32,5 @@ public record EmailContent(
         List<String> bcc,
         String subject,
         String bodyHtml,
-        String bodyText) {}
+        String bodyText,
+        String priority) {}

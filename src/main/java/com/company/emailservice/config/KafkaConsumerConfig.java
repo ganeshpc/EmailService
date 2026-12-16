@@ -1,37 +1,41 @@
 package com.company.emailservice.config;
 
+import java.time.Clock;
+import java.util.HashMap;
+import java.util.Map;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.common.serialization.StringDeserializer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.core.ConsumerFactory;
+import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
 import org.springframework.kafka.listener.ContainerProperties;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.util.backoff.FixedBackOff;
 
 /**
- * How the Kafka listener commits offsets, and what happens when processing throws.
+ * How the Kafka listeners commit offsets, and what happens when processing throws.
  *
  * <p>An offset is the position of a consumer in a partition: "I have finished every
- * message before this one." Kafka stores that position for the consumer group. If we
- * committed the offset before the status row was saved, a crash would drop the message
- * even though we had no durable record of it. If we committed it before the mail
- * server accepted the message, a crash would drop the email. So the listener commits
- * by hand, and only the processor calls {@code acknowledge()}, after the row is
- * {@code SENT} or {@code FAILED}.
- *
- * <p>Auto-commit is off in {@code application.yml}. With auto-commit on, Kafka would
+ * message before this one." Kafka stores that position for the consumer group. The
+ * offset is committed only after the status row is updated and, when the event is
+ * handed to a retry topic or the dead letter topic, only after the broker has
+ * acknowledged that publish. Auto-commit is off. With auto-commit on, Kafka would
  * advance the offset on a timer even when we had not acknowledged.
+ *
+ * <p>The retry listener has its own factory that fetches one record per poll. A
+ * not-yet-due record is left uncommitted. If a later record from the same poll were
+ * acknowledged, Kafka would skip the one still waiting.
  */
 @Configuration
 public class KafkaConsumerConfig {
 
     /**
-     * Builds the factory {@code @KafkaListener} uses by default.
+     * Builds the factory the normal-topic {@code @KafkaListener} uses by default.
      *
      * <p>One consumer thread is enough for this slice. The topic still has many
      * partitions, so a later slice can raise the thread count without recreating it.
-     * The thread count should stay at or below the partition count: extra threads
-     * would have no partition to read.
      *
      * @param consumerFactory Spring Boot's factory, already wired to the bootstrap
      *     servers, group id and string deserializers from configuration
@@ -44,23 +48,58 @@ public class KafkaConsumerConfig {
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(consumerFactory);
         factory.setConcurrency(1);
+        manualCommits(factory);
+        return factory;
+    }
 
+    /**
+     * Factory for the three retry topics. {@code max.poll.records} is 1 so the
+     * listener never holds a second record while the first is paused for its delay.
+     *
+     * @param consumerFactory the shared factory; its settings are copied, not changed
+     * @return the listener factory named {@code retryKafkaListenerContainerFactory}
+     */
+    @Bean
+    public ConcurrentKafkaListenerContainerFactory<String, String> retryKafkaListenerContainerFactory(
+            ConsumerFactory<String, String> consumerFactory) {
+        Map<String, Object> props = new HashMap<>(consumerFactory.getConfigurationProperties());
+        props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, 1);
+        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+        ConcurrentKafkaListenerContainerFactory<String, String> factory =
+                new ConcurrentKafkaListenerContainerFactory<>();
+        factory.setConsumerFactory(new DefaultKafkaConsumerFactory<>(props));
+        factory.setConcurrency(1);
+        manualCommits(factory);
+        return factory;
+    }
+
+    /**
+     * Clock used for retry due times. Tests can replace the bean; production uses UTC.
+     *
+     * @return the system UTC clock
+     */
+    @Bean
+    public Clock clock() {
+        return Clock.systemUTC();
+    }
+
+    /**
+     * Manual immediate commits, and an error handler that seeks back forever without
+     * committing. That path is for infrastructure failures (database down, publish
+     * not acknowledged). Classified email failures are retried or dead-lettered by
+     * the processor, which then acknowledges.
+     */
+    private static void manualCommits(ConcurrentKafkaListenerContainerFactory<String, String> factory) {
         ContainerProperties containers = factory.getContainerProperties();
-        // MANUAL_IMMEDIATE commits inside acknowledge(), on the listener thread,
-        // instead of waiting for the next poll. Sync so the commit finishes before
-        // the method returns: the offset is durable by the time we move on.
+        // MANUAL_IMMEDIATE commits inside acknowledge(), on the listener thread.
+        // Sync so the commit finishes before the method returns.
         containers.setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
         containers.setSyncCommits(true);
 
-        // A send that throws leaves the row PENDING and does not acknowledge.
-        // This handler seeks back to that message and tries again forever.
-        // It must not commit on the way past: committing would skip a message whose
-        // status row is still PENDING, and the email would never be sent.
-        // Classification into retry topics and the dead letter topic is a later slice.
         DefaultErrorHandler errors = new DefaultErrorHandler(new FixedBackOff(1_000L, FixedBackOff.UNLIMITED_ATTEMPTS));
         errors.setAckAfterHandle(false);
         errors.setCommitRecovered(false);
         factory.setCommonErrorHandler(errors);
-        return factory;
     }
 }

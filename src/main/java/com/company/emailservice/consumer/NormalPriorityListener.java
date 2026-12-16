@@ -1,10 +1,8 @@
 package com.company.emailservice.consumer;
 
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.support.Acknowledgment;
-import org.springframework.kafka.support.KafkaHeaders;
-import org.springframework.messaging.handler.annotation.Header;
-import org.springframework.messaging.handler.annotation.Payload;
 import org.springframework.stereotype.Component;
 
 /**
@@ -18,8 +16,9 @@ import org.springframework.stereotype.Component;
  * partition and meets the same status row.
  *
  * <p>This class does not acknowledge. The processor does, and only after the status
- * row has been updated. If the processor throws, this method throws, and the error
- * handler leaves the offset where it is.
+ * row has been updated and any retry or dead-letter publish has been acknowledged.
+ * If the processor throws, this method throws, and the error handler leaves the
+ * offset where it is.
  */
 @Component
 public class NormalPriorityListener {
@@ -34,24 +33,18 @@ public class NormalPriorityListener {
     }
 
     /**
-     * Consumes one record from the normal topic.
+     * Consumes one record from the normal topic. The topic name comes from
+     * configuration. Retry headers are passed through so an event that already used
+     * a retry topic moves to the next delay instead of starting again at 30 seconds.
+     * The JSON value is never logged.
      *
-     * <p>The topic name comes from configuration so a different environment can
-     * rename it without a code change. The value is the JSON event. The key is the
-     * event id when the publisher followed the contract; a missing key is passed
-     * through as null and fails validation.
-     *
-     * @param payload JSON value; never logged, because it contains the body and the recipients
-     * @param key message key, or null
+     * @param record key, JSON value, topic and headers; the value is never logged
      * @param acknowledgment handle the processor uses to commit the offset
      */
     @KafkaListener(
             topics = "${email-service.topics.normal}",
             groupId = "${spring.kafka.consumer.group-id}")
-    public void onNormalEvent(
-            @Payload String payload,
-            @Header(name = KafkaHeaders.RECEIVED_KEY, required = false) String key,
-            Acknowledgment acknowledgment) {
-        processor.process(key, payload, acknowledgment);
+    public void onNormalEvent(ConsumerRecord<String, String> record, Acknowledgment acknowledgment) {
+        processor.process(record.key(), record.value(), record.topic(), record.headers(), acknowledgment);
     }
 }

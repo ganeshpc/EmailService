@@ -1,13 +1,22 @@
 package com.company.emailservice.consumer;
 
-import com.company.emailservice.event.EmailAddressMasker;
+import com.company.emailservice.config.EmailServiceProperties;
 import com.company.emailservice.event.EmailContent;
 import com.company.emailservice.event.EmailEventParser;
 import com.company.emailservice.event.HtmlBodySanitizer;
 import com.company.emailservice.event.IncomingEmail;
+import com.company.emailservice.failure.ClassifiedFailure;
+import com.company.emailservice.failure.FailureClassifier;
+import com.company.emailservice.failure.FailureHeaders;
+import com.company.emailservice.failure.FailurePublisher;
+import com.company.emailservice.failure.RetrySchedule;
+import com.company.emailservice.failure.SendFailureMonitor;
 import com.company.emailservice.send.SmtpEmailSender;
 import com.company.emailservice.status.Claim;
 import com.company.emailservice.status.SendStatusRepository;
+import java.util.Optional;
+import org.apache.kafka.common.header.Headers;
+import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.kafka.support.Acknowledgment;
@@ -18,15 +27,20 @@ import org.springframework.stereotype.Component;
  *
  * <p>The event id is the idempotency key. The processor claims a PENDING row keyed
  * by that id, sends only when the row is new or still unfinished, and acknowledges
- * the Kafka offset only after the row is SENT or FAILED. Acknowledging is the offset
- * commit. Doing it earlier would let a crash drop the message. Doing it when the
- * send throws would drop an email whose row is still PENDING.
+ * the Kafka offset only after the row is SENT or FAILED and any retry or dead-letter
+ * publish has been acknowledged by the broker. A temporary failure leaves the row
+ * PENDING, publishes to the next retry topic, and only then acknowledges. The
+ * retried event resumes the same row.
+ *
+ * <p>A database failure or a failed publish is not classified and not dead-lettered.
+ * The method throws, the error handler backs off, and Kafka delivers the record
+ * again. Dead-lettering an event we could not durably record would lose it.
  *
  * <p>A PENDING row is continued, not skipped. The design text says "skip if already
- * seen", which would also skip a crash halfway through. This slice follows the more
- * specific rule: SENT and FAILED are skipped, PENDING is tried again. The cost is
- * described on {@link SendStatusRepository}: a crash between SMTP acceptance and the
- * status update can send the email twice.
+ * seen", which would also skip a crash halfway through. SENT and FAILED are skipped.
+ * PENDING is tried again. A crash between SMTP acceptance and the status update can
+ * send the email twice. A crash between a retry publish and the offset commit can
+ * put a second copy on the retry topic. Both are the at-least-once gap.
  */
 @Component
 public class EmailEventProcessor {
@@ -37,45 +51,80 @@ public class EmailEventProcessor {
     private final SendStatusRepository statuses;
     private final HtmlBodySanitizer sanitizer;
     private final SmtpEmailSender sender;
+    private final FailureClassifier classifier;
+    private final FailurePublisher publisher;
+    private final RetrySchedule schedule;
+    private final SendFailureMonitor monitor;
+    private final EmailServiceProperties properties;
 
     /**
      * @param parser schema and code-rule validation
      * @param statuses dedupe row and status updates
      * @param sanitizer HTML allow-list applied before send
      * @param sender pooled SMTP send
+     * @param classifier temporary, permanent, or unknown
+     * @param publisher retry and dead-letter publishes
+     * @param schedule which retry topic comes next
+     * @param monitor seam for the slice-3 circuit breaker; this slice's monitor does nothing
+     * @param properties topic names, used when a caller does not pass the source topic
      */
     public EmailEventProcessor(
             EmailEventParser parser,
             SendStatusRepository statuses,
             HtmlBodySanitizer sanitizer,
-            SmtpEmailSender sender) {
+            SmtpEmailSender sender,
+            FailureClassifier classifier,
+            FailurePublisher publisher,
+            RetrySchedule schedule,
+            SendFailureMonitor monitor,
+            EmailServiceProperties properties) {
         this.parser = parser;
         this.statuses = statuses;
         this.sanitizer = sanitizer;
         this.sender = sender;
+        this.classifier = classifier;
+        this.publisher = publisher;
+        this.schedule = schedule;
+        this.monitor = monitor;
+        this.properties = properties;
     }
 
     /**
-     * Handles one record. Returns normally only after the offset may be committed,
-     * and the commit is the {@code acknowledgment.acknowledge()} call in this method.
-     * An exception means "do not commit"; the error handler seeks back so the same
-     * record is read again.
-     *
-     * <p>The body and the recipient list are never logged. The log line carries the
-     * event id, the publisher, and a recipient count.
+     * Handles one record from the normal topic. Tests and the listener that do not
+     * care about retry headers use this.
      *
      * @param key Kafka message key, expected to equal the event id
      * @param payload JSON value
-     * @param acknowledgment manual offset commit handle; committing it is permanent
-     *     for this consumer group
+     * @param acknowledgment manual offset commit handle
      */
     public void process(String key, String payload, Acknowledgment acknowledgment) {
-        IncomingEmail incoming = parser.parse(key, payload);
-        // No id means no status row. Committing would forget the message with nothing
-        // stored. Leaving it uncommitted blocks the partition until a later slice can
-        // dead-letter a message that has no id. That is deliberate.
+        process(key, payload, properties.getTopics().getNormal(), new RecordHeaders(), acknowledgment);
+    }
+
+    /**
+     * Handles one record. Returns normally only after the offset may be committed.
+     * An exception means "do not commit"; the error handler seeks back so the same
+     * record is read again. That is reserved for infrastructure failures.
+     *
+     * <p>The body and the recipient list are never logged. Addresses inside a
+     * failure reason are masked by the classifier before they reach the log.
+     *
+     * @param key Kafka message key, or null
+     * @param payload JSON value
+     * @param sourceTopic topic this record was read from
+     * @param headers retry headers from a previous attempt; empty on the first delivery
+     * @param acknowledgment manual offset commit handle
+     */
+    public void process(
+            String key, String payload, String sourceTopic, Headers headers, Acknowledgment acknowledgment) {
+        IncomingEmail incoming = parser.parse(key, payload, sourceTopic);
         if (incoming.storageId() == null) {
-            throw new IllegalStateException("event has no usable id; offset left uncommitted");
+            // No id means no status row. The dead letter topic still gets the bytes,
+            // and the offset is committed so the partition is not stuck.
+            deadLetter(key, payload, headers, sourceTopic, classifier.classifyValidation(incoming.failureReason()));
+            log.info("dead lettered event with no usable id reason={}", incoming.failureReason());
+            acknowledgment.acknowledge();
+            return;
         }
         log.info(
                 "received eventId={} sourceService={} correlationId={}",
@@ -86,16 +135,13 @@ public class EmailEventProcessor {
         Claim claim = statuses.claim(incoming.storageId(), incoming.sourceService(), incoming.correlationId());
         if (claim == Claim.TERMINAL) {
             log.info("eventId={} already terminal; not sending", incoming.storageId());
-            // The row was updated by the earlier attempt. Committing now is still
-            // "commit only once the status row is durable."
             acknowledgment.acknowledge();
             return;
         }
 
         if (!incoming.sendable()) {
-            statuses.markFailed(incoming.storageId(), incoming.failureReason());
-            log.info("eventId={} failed permanently: {}", incoming.storageId(), incoming.failureReason());
-            acknowledgment.acknowledge();
+            permanent(key, payload, headers, sourceTopic, incoming.storageId(),
+                    classifier.classifyValidation(incoming.failureReason()), acknowledgment);
             return;
         }
 
@@ -106,44 +152,96 @@ public class EmailEventProcessor {
         try {
             sender.send(content, safeHtml);
         } catch (RuntimeException ex) {
-            // Stay PENDING. Do not acknowledge. Kafka will deliver this event again.
-            // The mail library's own message often hides the real failure, so log the
-            // cause type as well. Addresses inside either message are masked.
-            String detail = failureChain(ex);
-            log.warn(
-                    "eventId={} send failed ({}); status stays PENDING and the offset is not committed",
-                    content.eventId(),
-                    detail);
-            throw new IllegalStateException("smtp send failed for event " + content.eventId() + ": " + detail, ex);
+            onSendFailure(key, payload, headers, sourceTopic, content.eventId(), ex, acknowledgment);
+            return;
         }
         statuses.markSent(content.eventId());
         log.info("eventId={} marked SENT", content.eventId());
-        // The status row is durable before this line. The commit is synchronous
-        // (see KafkaConsumerConfig), so it finishes before this method returns.
         acknowledgment.acknowledge();
     }
 
     /**
-     * Walks the cause chain so a wrapped SMTP failure still shows the innermost
-     * reason. Each message is masked; the chain is capped so a loop cannot grow it.
-     *
-     * @param failure the exception thrown by the sender
-     * @return a single line of type and message for each cause
+     * A send threw. Infrastructure failures propagate so the offset stays put.
+     * Anything else is retried or dead-lettered. The monitor is told first so
+     * slice 3 can count the signal before the event leaves the main topic.
      */
-    private static String failureChain(Throwable failure) {
-        StringBuilder detail = new StringBuilder();
-        Throwable cursor = failure;
-        int depth = 0;
-        while (cursor != null && depth < 6) {
-            if (detail.length() > 0) {
-                detail.append(" <- ");
-            }
-            detail.append(cursor.getClass().getSimpleName())
-                    .append(": ")
-                    .append(EmailAddressMasker.maskEmailsIn(String.valueOf(cursor.getMessage())));
-            cursor = cursor.getCause();
-            depth++;
+    private void onSendFailure(
+            String key,
+            String payload,
+            Headers headers,
+            String sourceTopic,
+            String eventId,
+            RuntimeException failure,
+            Acknowledgment acknowledgment) {
+        if (classifier.redeliverInstead(failure)) {
+            log.warn("eventId={} infrastructure failure; offset left uncommitted", eventId);
+            throw failure;
         }
-        return detail.toString();
+        ClassifiedFailure classified = classifier.classify(failure);
+        monitor.onSendFailure(classified);
+        int done = FailureHeaders.attempt(headers);
+        int failureCount = done + 1;
+        String original = FailureHeaders.originalTopic(headers, sourceTopic);
+        Optional<String> next = schedule.nextTopic(classified.bucket(), failureCount);
+        if (next.isEmpty()) {
+            permanent(key, payload, headers, sourceTopic, eventId, classified, acknowledgment);
+            return;
+        }
+        publisher.publishRetry(key, payload, next.get(), failureCount, original, classified);
+        log.info(
+                "eventId={} retried bucket={} kind={} smtpReply={} attempt={} nextTopic={} reason={}",
+                eventId,
+                classified.bucket(),
+                classified.kind(),
+                smtpReply(classified),
+                failureCount,
+                next.get(),
+                classified.reason());
+        // The row stays PENDING. The commit waits until the retry publish has been acked,
+        // which publishRetry does before returning.
+        acknowledgment.acknowledge();
+    }
+
+    /**
+     * Dead-letter first, then mark FAILED, then commit. A crash after the publish
+     * and before the status update leaves the row PENDING, so the redelivery
+     * dead-letters again and then records the failure. A crash after the status
+     * update and before the commit sees a terminal row and commits without sending.
+     */
+    private void permanent(
+            String key,
+            String payload,
+            Headers headers,
+            String sourceTopic,
+            String eventId,
+            ClassifiedFailure classified,
+            Acknowledgment acknowledgment) {
+        int done = FailureHeaders.attempt(headers);
+        String original = FailureHeaders.originalTopic(headers, sourceTopic);
+        publisher.publishDeadLetter(key, payload, done, original, classified);
+        statuses.markFailed(eventId, classified.reason());
+        log.info(
+                "eventId={} dead lettered bucket={} kind={} smtpReply={} attempt={} reason={}",
+                eventId,
+                classified.bucket(),
+                classified.kind(),
+                smtpReply(classified),
+                done,
+                classified.reason());
+        acknowledgment.acknowledge();
+    }
+
+    private void deadLetter(
+            String key, String payload, Headers headers, String sourceTopic, ClassifiedFailure classified) {
+        publisher.publishDeadLetter(
+                key,
+                payload,
+                FailureHeaders.attempt(headers),
+                FailureHeaders.originalTopic(headers, sourceTopic),
+                classified);
+    }
+
+    private static String smtpReply(ClassifiedFailure classified) {
+        return classified.smtpReplyCode() == null ? "-" : classified.smtpReplyCode().toString();
     }
 }

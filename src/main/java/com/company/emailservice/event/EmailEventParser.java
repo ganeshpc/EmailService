@@ -59,15 +59,30 @@ public class EmailEventParser {
     }
 
     /**
-     * Parses one message. Never throws for a bad payload: a bad payload is a result
-     * with a failure reason, so the caller can record it and commit the offset.
-     * Throws only when the schema machinery itself breaks, which is a bug.
+     * Parses a message read from the normal topic. Same as
+     * {@link #parse(String, String, String)} with the configured normal topic, so a
+     * {@code high} priority on this path is still a permanent mismatch.
+     *
+     * @param key the Kafka message key
+     * @param payload the JSON value
+     * @return a sendable email or a failure
+     */
+    public IncomingEmail parse(String key, String payload) {
+        return parse(key, payload, properties.topics.normal);
+    }
+
+    /**
+     * Parses one message from a known topic. The priority field has to match that
+     * topic: {@code high} is legal only on the high-priority topic, which slice 8
+     * will consume. This slice's retry path calls the processor with that topic
+     * name when a test or a later listener hands it a high-priority event.
      *
      * @param key the Kafka message key; the contract says this is the event id
      * @param payload the JSON value; may be null or garbage
+     * @param sourceTopic the topic the record was read from
      * @return a sendable email or a failure, with a storage id when one can be chosen
      */
-    public IncomingEmail parse(String key, String payload) {
+    public IncomingEmail parse(String key, String payload, String sourceTopic) {
         if (payload == null || payload.isBlank()) {
             return unreadable(key, "event is not valid JSON");
         }
@@ -93,7 +108,7 @@ public class EmailEventParser {
             return new IncomingEmail(storageId, source, correlationId, cap(reason), null);
         }
 
-        String ruleFailure = codeRules(node, key, eventId);
+        String ruleFailure = codeRules(node, key, eventId, sourceTopic);
         if (ruleFailure != null) {
             return new IncomingEmail(storageId, source, correlationId, ruleFailure, null);
         }
@@ -108,7 +123,8 @@ public class EmailEventParser {
                 strings(node, "bcc"),
                 node.get("subject").asText(),
                 node.get("bodyHtml").asText(),
-                text(node.get("bodyText")));
+                text(node.get("bodyText")),
+                node.hasNonNull("priority") ? node.get("priority").asText() : "normal");
         return new IncomingEmail(eventId, content.sourceService(), correlationId, null, content);
     }
 
@@ -118,7 +134,7 @@ public class EmailEventParser {
      *
      * @return a failure reason, or null when the event can be sent
      */
-    private String codeRules(JsonNode node, String key, String eventId) {
+    private String codeRules(JsonNode node, String key, String eventId, String sourceTopic) {
         // The key is how Kafka chooses the partition. It has to be the event id so a
         // redelivery of the same event stays on the same partition and hits the same
         // status row. A mismatch is a permanent failure; we still store the row under
@@ -157,11 +173,14 @@ public class EmailEventParser {
             return "attachments are not supported yet";
         }
 
-        // This consumer only reads the normal topic. "high" on this topic would jump
-        // the queue the high topic exists to protect. A missing priority means normal.
+        // Priority has to match the topic. A missing priority means normal, so it
+        // belongs on the normal topic. High on the normal topic would jump the queue
+        // the high topic exists to protect. The high topic is consumed in a later slice;
+        // a retry of a high event is routed back there by the retry listener.
         String priority = node.hasNonNull("priority") ? node.get("priority").asText() : "normal";
-        if (!"normal".equals(priority)) {
-            return "priority " + priority + " does not match topic " + properties.topics.normal;
+        String expected = properties.topics.high.equals(sourceTopic) ? "high" : "normal";
+        if (!expected.equals(priority)) {
+            return "priority " + priority + " does not match topic " + sourceTopic;
         }
         return null;
     }

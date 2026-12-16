@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Prints records from a Kafka topic, including headers. Use it to inspect the
+# dead letter topic or a retry topic while the local stack is up.
+#
+# Usage, from the repo root or anywhere:
+#   scripts/read-topic email.dlt
+#   scripts/read-topic email.retry.30s 20
+#
+# Requires docker compose (the local Kafka). Reads from the beginning and stops
+# after a short idle, so an empty topic returns nothing rather than waiting forever.
+
+set -euo pipefail
+
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+  echo "usage: scripts/read-topic <topic> [max-messages]" >&2
+  exit 1
+fi
+
+TOPIC=$1
+MAX=${2:-50}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+
+exec docker compose exec -T kafka \
+  /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 \
+  --topic "$TOPIC" \
+  --from-beginning \
+  --timeout-ms 8000 \
+  --max-messages "$MAX" \
+  --formatter-property print.key=true \
+  --formatter-property print.headers=true \
+  --formatter-property print.timestamp=true

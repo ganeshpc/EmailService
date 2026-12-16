@@ -68,8 +68,8 @@ public class EmailServiceProperties {
         public String high = "email.events.high";
 
         /**
-         * First retry delay, 30 seconds. A later slice produces failed events here and
-         * consumes them after the delay. Shared by both priorities.
+         * First retry delay, 30 seconds. Temporary failures are produced here and
+         * consumed after the configured delay. Shared by both priorities.
          * Default {@code email.retry.30s}.
          */
         public String retry30s = "email.retry.30s";
@@ -88,8 +88,8 @@ public class EmailServiceProperties {
 
         /**
          * Dead letter topic: events that failed permanently or exhausted retries.
-         * A later slice produces to it; people inspect and replay it. Nothing consumes
-         * it automatically. Default {@code email.dlt}.
+         * People inspect and replay it. Nothing consumes it automatically.
+         * Default {@code email.dlt}.
          */
         public String dlt = "email.dlt";
 

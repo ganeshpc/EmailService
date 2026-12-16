@@ -14,7 +14,16 @@ spring:
     producer:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      # acks=all plus idempotence: a retry or dead-letter publish is not "done"
+      # until every in-sync replica has it, and a producer retry of that same send
+      # does not create a second copy. A crash after the ack and before the consumer
+      # commits can still publish once more. That is at-least-once, and it is visible.
       acks: all
+      properties:
+        enable.idempotence: true
+        # Give up metadata waits quickly so a down broker redelivers the event
+        # instead of pinning the listener thread for a minute.
+        max.block.ms: 10000
     listener:
       ack-mode: manual_immediate
   datasource:
@@ -54,3 +63,11 @@ email-service:
     pool-claim-timeout: 10s
     # Idle pooled connections are closed so a server that drops idle sockets does not leave dead ones behind.
     pool-idle-timeout: 60s
+  retry:
+    # Delays are the design's backoff. Jitter is ±20% so a burst of failures does not
+    # retry in lockstep. Unknown failures get the same three hops, then the dead letter topic.
+    delay-30s: 30s
+    delay-5m: 5m
+    delay-1h: 1h
+    jitter-ratio: 0.2
+    max-unknown-attempts: 3

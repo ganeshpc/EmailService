@@ -2,7 +2,10 @@ package com.company.emailservice.consumer;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -10,21 +13,29 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.company.emailservice.config.EmailServiceProperties;
+import com.company.emailservice.config.RetrySettings;
 import com.company.emailservice.event.EmailEventParser;
 import com.company.emailservice.event.HtmlBodySanitizer;
+import com.company.emailservice.failure.ClassifiedFailure;
+import com.company.emailservice.failure.FailureClassifier;
+import com.company.emailservice.failure.FailurePublisher;
+import com.company.emailservice.failure.RetrySchedule;
+import com.company.emailservice.failure.SendFailureMonitor;
 import com.company.emailservice.send.SmtpEmailSender;
 import com.company.emailservice.status.Claim;
 import com.company.emailservice.status.SendStatusRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.kafka.common.errors.TimeoutException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.kafka.support.Acknowledgment;
 
 /**
- * The offset commit is a line of code that runs only after the status write.
- * These tests lock that order without Kafka. The delivery test checks that a
- * real broker's committed offset moves once the row is SENT.
+ * The offset commit is a line of code that runs only after the status write and,
+ * on a failure, only after the retry or dead-letter publish. These tests lock
+ * that order without Kafka. The delivery and failure tests check a real broker.
  */
 class EmailEventProcessorTest {
 
@@ -32,26 +43,39 @@ class EmailEventProcessorTest {
 
     private SendStatusRepository statuses;
     private SmtpEmailSender sender;
+    private FailurePublisher publisher;
     private Acknowledgment acknowledgment;
     private EmailEventProcessor processor;
 
     /**
-     * Real parser and sanitizer, fake database and mailer. The parser has to accept
-     * the fixture or the send path would never be reached.
+     * Real parser, classifier and schedule. Fake database, mailer and publisher.
+     * The parser has to accept the fixture or the send path would never be reached.
      */
     @BeforeEach
     void setUp() {
         statuses = mock(SendStatusRepository.class);
         sender = mock(SmtpEmailSender.class);
+        publisher = mock(FailurePublisher.class);
         acknowledgment = mock(Acknowledgment.class);
-        EmailEventParser parser = new EmailEventParser(new ObjectMapper(), new EmailServiceProperties());
-        processor = new EmailEventProcessor(parser, statuses, new HtmlBodySanitizer(), sender);
+        EmailServiceProperties properties = new EmailServiceProperties();
+        EmailEventParser parser = new EmailEventParser(new ObjectMapper(), properties);
+        processor = new EmailEventProcessor(
+                parser,
+                statuses,
+                new HtmlBodySanitizer(),
+                sender,
+                new FailureClassifier(),
+                publisher,
+                new RetrySchedule(properties, new RetrySettings()),
+                mock(SendFailureMonitor.class),
+                properties);
         when(statuses.claim(anyString(), anyString(), any())).thenReturn(Claim.FRESH);
     }
 
     /**
      * Scenario: SMTP accepts the message and the PENDING row can be updated.
-     * Expected: markSent runs, and only then is the offset acknowledged.
+     * Expected: markSent runs, and only then is the offset acknowledged. Nothing
+     * is published to a retry topic or the dead letter topic.
      */
     @Test
     void acknowledgesOnlyAfterStatusIsSent() {
@@ -60,25 +84,84 @@ class EmailEventProcessorTest {
         InOrder order = inOrder(statuses, acknowledgment);
         order.verify(statuses).markSent(EVENT_ID);
         order.verify(acknowledgment).acknowledge();
+        verify(publisher, never()).publishRetry(any(), any(), any(), anyInt(), any(), any());
+        verify(publisher, never()).publishDeadLetter(any(), any(), anyInt(), any(), any());
     }
 
     /**
-     * Scenario: the mail server throws before accepting the message.
-     * Expected: the row is not marked SENT, and the offset is not acknowledged,
-     * so a redelivery can try again while the row is still PENDING.
+     * Scenario: the mail server throws a connection timeout before accepting.
+     * Expected: the failure is temporary, so the event is published to the first
+     * retry topic and only then is the offset acknowledged. The row is not marked
+     * SENT or FAILED; it stays PENDING for the retry.
      */
     @Test
-    void doesNotAcknowledgeWhenSendFails() {
-        org.mockito.Mockito.doThrow(new IllegalStateException("connection timed out for a@example.com"))
+    void temporaryFailurePublishesRetryThenAcknowledges() {
+        doThrow(new IllegalStateException("connection timed out for a@example.com"))
                 .when(sender)
                 .send(any(), anyString());
 
-        assertThatThrownBy(() -> processor.process(EVENT_ID, validEvent(), acknowledgment))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("smtp send failed");
+        processor.process(EVENT_ID, validEvent(), acknowledgment);
 
+        InOrder order = inOrder(publisher, acknowledgment);
+        order.verify(publisher).publishRetry(
+                eq(EVENT_ID), anyString(), eq("email.retry.30s"), eq(1), eq("email.events.normal"), any());
+        order.verify(acknowledgment).acknowledge();
         verify(statuses, never()).markSent(anyString());
+        verify(statuses, never()).markFailed(anyString(), any());
+    }
+
+    /**
+     * Scenario: the retry publish itself fails because Kafka did not acknowledge.
+     * Expected: the offset is not acknowledged and the row is not marked FAILED.
+     * The error handler will deliver the same record again.
+     */
+    @Test
+    void retryPublishFailureDoesNotAcknowledge() {
+        doThrow(new IllegalStateException("connection timed out"))
+                .when(sender)
+                .send(any(), anyString());
+        doThrow(new TimeoutException("broker"))
+                .when(publisher)
+                .publishRetry(any(), any(), any(), anyInt(), any(), any());
+
+        assertThatThrownBy(() -> processor.process(EVENT_ID, validEvent(), acknowledgment))
+                .isInstanceOf(TimeoutException.class);
+
         verify(acknowledgment, never()).acknowledge();
+        verify(statuses, never()).markFailed(anyString(), any());
+        verify(statuses, never()).markSent(anyString());
+    }
+
+    /**
+     * Scenario: the database rejects the SENT update.
+     * Expected: the offset is not acknowledged and the event is not dead-lettered.
+     * A database outage must redeliver, not drop the email.
+     */
+    @Test
+    void databaseFailureDoesNotDeadLetterOrAcknowledge() {
+        doThrow(new DataAccessResourceFailureException("db down")).when(statuses).markSent(EVENT_ID);
+
+        assertThatThrownBy(() -> processor.process(EVENT_ID, validEvent(), acknowledgment))
+                .isInstanceOf(DataAccessResourceFailureException.class);
+
+        verify(acknowledgment, never()).acknowledge();
+        verify(publisher, never()).publishDeadLetter(any(), any(), anyInt(), any(), any(ClassifiedFailure.class));
+    }
+
+    /**
+     * Scenario: the body is not a valid event, but the key can be stored.
+     * Expected: the dead letter publish happens, then the row is marked FAILED,
+     * then the offset is acknowledged. No mail is sent.
+     */
+    @Test
+    void permanentValidationDeadLettersBeforeMarkingFailed() {
+        processor.process(EVENT_ID, "{}", acknowledgment);
+
+        InOrder order = inOrder(publisher, statuses, acknowledgment);
+        order.verify(publisher).publishDeadLetter(eq(EVENT_ID), eq("{}"), eq(0), eq("email.events.normal"), any());
+        order.verify(statuses).markFailed(eq(EVENT_ID), anyString());
+        order.verify(acknowledgment).acknowledge();
+        verify(sender, never()).send(any(), anyString());
     }
 
     /**
@@ -94,6 +177,7 @@ class EmailEventProcessorTest {
 
         verify(sender, never()).send(any(), anyString());
         verify(statuses, never()).markSent(anyString());
+        verify(publisher, never()).publishDeadLetter(any(), any(), anyInt(), any(), any());
         verify(acknowledgment).acknowledge();
     }
 

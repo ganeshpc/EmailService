@@ -5,8 +5,8 @@ package com.company.emailservice.event;
  *
  * <p>{@code storageId} is the id used as the status-row primary key. It is the
  * event id when that id fits the column, otherwise the Kafka key. It is null only
- * when neither is usable, and then the consumer must not commit the offset, because
- * there is nowhere to record the failure.
+ * when neither is usable. That message is published to the dead letter topic with
+ * no status row, and the offset is then committed so the partition is not stuck.
  *
  * <p>{@code failureReason} is set for a message we will not send: bad schema, a code
  * rule, template mode, or attachments. {@code content} is set only when the message
