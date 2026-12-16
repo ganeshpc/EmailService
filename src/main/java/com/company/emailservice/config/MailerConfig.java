@@ -27,6 +27,8 @@ import org.springframework.context.annotation.Configuration;
  * <p>Sends are synchronous. We have to know the server accepted the message before the
  * status row becomes SENT and the offset is committed. An async send would return
  * before that answer.
+ *
+ * <p>See docs/concepts.md, "The bulkhead and connection pooling".
  */
 @Configuration
 public class MailerConfig {
@@ -57,6 +59,7 @@ public class MailerConfig {
         return plan;
     }
 
+    /** Builds this process's SMTP client: synchronous, pooled, and capped at the capacity-plan slice. */
     @Bean
     public Mailer mailer(EmailServiceProperties properties, CapacityPlan plan) {
         EmailServiceProperties.Smtp smtp = properties.smtp;

@@ -79,9 +79,9 @@ public class StatusController {
      * (default 50, capped). The query filters {@code source_service} then
      * {@code updated_at}, which is the {@code (source_service, updated_at)} index,
      * and breaks ties on {@code event_id} so a page boundary does not skip a row.
-     * Output: {@link FailurePage}. Errors: 400 for a bad window or page, 401,
-     * 429. The caller cannot ask for another service's rows; there is no
-     * service parameter.
+     * Output: {@link FailurePage}. Errors: 400 for a bad window, status, page or
+     * size, 401, 429. The caller cannot ask for another service's rows; there is
+     * no service parameter.
      *
      * @param from window start, inclusive
      * @param to window end, inclusive
@@ -140,6 +140,7 @@ public class StatusController {
                 statuses.list(caller, start, end, chosen, pageSize, offset));
     }
 
+    /** Requires an ISO-8601 instant and answers 400 otherwise, so a bad window never reaches the query. */
     private static Instant parseInstant(String raw, String name) {
         if (raw == null || raw.isBlank()) {
             throw new QueryProblem(HttpStatus.BAD_REQUEST, name + " is required (ISO-8601 instant)");

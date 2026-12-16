@@ -26,6 +26,8 @@ import java.util.Deque;
  * throws {@link SendPermitUnavailableException}. The processor writes no status
  * row and does not commit the offset, so Kafka delivers the event again. The
  * timeout is a delay, not a failure and not a retry.
+ *
+ * <p>See docs/concepts.md, "The priority permit gate".
  */
 public final class PriorityPermitGate implements AutoCloseable {
 
@@ -142,6 +144,7 @@ public final class PriorityPermitGate implements AutoCloseable {
         }
     }
 
+    /** Oldest waiter still waiting. One that was already granted is no longer eligible. */
     private static Waiter poll(Deque<Waiter> queue) {
         while (!queue.isEmpty()) {
             Waiter waiter = queue.removeFirst();

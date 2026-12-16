@@ -49,6 +49,7 @@ class StatusApiTest {
         POSTGRES.start();
     }
 
+    /** Points Spring at Postgres and sets listener, limit, retention, and breaker properties. */
     @DynamicPropertySource
     static void containers(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
@@ -74,16 +75,28 @@ class StatusApiTest {
     @Value("${email-service.security.service-name-claim}") private String claim;
     @Value("${email-service.security.audience}") private String audience;
 
+    /**
+     * Scenario: an earlier test may have left status rows.
+     * Expected: send_status is empty before this test inserts or reads.
+     */
     @BeforeEach
     void emptyStatus() {
         jdbc.update("DELETE FROM send_status");
     }
 
+    /**
+     * Scenario: a test may have opened the circuit breaker.
+     * Expected: the breaker is reset so the next test does not inherit that state.
+     */
     @AfterEach
     void closeBreaker() {
         sends.circuitBreaker().reset();
     }
 
+    /**
+     * Scenario: the owning service reads a FAILED row for its own event.
+     * Expected: 200, and the body carries that event, service, correlation id, reason, and timestamps.
+     */
     @Test
     void ownerReadsStatus() throws Exception {
         Instant at = Instant.parse("2026-12-17T12:00:00Z");
@@ -99,6 +112,11 @@ class StatusApiTest {
                 .andExpect(jsonPath("$.updatedAt").value("2026-12-17T12:00:00Z"));
     }
 
+    /**
+     * Scenario: another service reads an existing id, and the owner reads an id that is not stored.
+     * Expected: both are 404 with the same not-found detail, and the other service's body
+     * does not name the owner.
+     */
     @Test
     void otherServiceAndUnknownIdAreTheSame404() throws Exception {
         insert("evt-1", "order-service", "SENT", null, Instant.now(), Instant.now());
@@ -114,6 +132,10 @@ class StatusApiTest {
         assertThat(hidden).doesNotContain("order-service");
     }
 
+    /**
+     * Scenario: a status read has no token, a bad signature, an expired token, or no service-name claim.
+     * Expected: each call is 401, and the bad signature is a problem+json response.
+     */
     @Test
     void missingInvalidExpiredAndClaimlessTokensAre401() throws Exception {
         http.perform(get("/emails/evt-1/status")).andExpect(status().isUnauthorized());
@@ -133,6 +155,12 @@ class StatusApiTest {
                 .andExpect(status().isUnauthorized());
     }
 
+    /**
+     * Scenario: the caller lists failures in a window that also holds its SENT and PENDING
+     * rows and another service's failure.
+     * Expected: the default page is that caller's three FAILED rows, newest first. PENDING
+     * is its own filter, and size 2 splits the failures across two pages.
+     */
     @Test
     void failuresAreTheCallersRowsNewestFirst() throws Exception {
         Instant older = Instant.parse("2026-12-16T00:00:00Z");
@@ -170,6 +198,11 @@ class StatusApiTest {
                 .andExpect(jsonPath("$.items[0].eventId").value("order-a"));
     }
 
+    /**
+     * Scenario: the failures query omits from, puts from after to, spans 1-17 December,
+     * uses status NOPE, size 101, or page -1.
+     * Expected: each of those requests is 400.
+     */
     @Test
     void badWindowsAndPageSizesAre400() throws Exception {
         String auth = bearer("order-service");
@@ -197,6 +230,10 @@ class StatusApiTest {
                 .andExpect(status().isBadRequest());
     }
 
+    /**
+     * Scenario: rate-service has no permits left, then both services read their own status row.
+     * Expected: rate-service gets 429 with Retry-After 60, and billing-service still gets 200.
+     */
     @Test
     void exceedingTheLimitIs429AndAnotherServiceIsNot() throws Exception {
         Instant now = Instant.now();
@@ -217,6 +254,10 @@ class StatusApiTest {
                 .andExpect(jsonPath("$.eventId").value("bill-row"));
     }
 
+    /**
+     * Scenario: the token audience is other-api, or the audience claim is absent.
+     * Expected: both status reads are 401.
+     */
     @Test
     void wrongOrMissingAudienceIs401() throws Exception {
         Instant now = Instant.now();
@@ -230,6 +271,10 @@ class StatusApiTest {
                 .andExpect(status().isUnauthorized());
     }
 
+    /**
+     * Scenario: the circuit breaker is open and health is called with no token.
+     * Expected: 200 and status UP.
+     */
     @Test
     void healthIsUpWithoutATokenWhileTheBreakerIsOpen() throws Exception {
         sends.circuitBreaker().transitionToOpenState();
@@ -238,6 +283,12 @@ class StatusApiTest {
                 .andExpect(jsonPath("$.status").value("UP"));
     }
 
+    /**
+     * Scenario: rows older than 30 days sit beside young rows and a PENDING row created
+     * earlier but updated recently. The delete cap is 2.
+     * Expected: one capped delete removes 2 rows, then the job removes the other 6 old
+     * rows and leaves the three young or recently updated ones.
+     */
     @Test
     void expiryDeletesOldRowsInBatchesAndKeepsYoungPending() throws Exception {
         Instant old = Instant.now().minus(Duration.ofDays(40));
@@ -259,6 +310,10 @@ class StatusApiTest {
         assertThat(ids()).containsExactlyInAnyOrder("young-sent", "young-pending", "retried-pending");
     }
 
+    /**
+     * Scenario: another connection holds the expiry advisory lock while an old FAILED row is due.
+     * Expected: deleteExpired removes nothing until the lock is released, then it deletes that row.
+     */
     @Test
     void expirySkipsWhenAnotherInstanceHoldsTheLock() throws Exception {
         Instant old = Instant.now().minus(Duration.ofDays(40));
@@ -276,11 +331,13 @@ class StatusApiTest {
         assertThat(count("lock-old")).isZero();
     }
 
+    /** Authorization header for a short-lived token of this service. */
     private String bearer(String service) {
         return "Bearer " + ApiTokens.sign(
                 secret, claim, service, Instant.now().plus(Duration.ofMinutes(5)), true, audience);
     }
 
+    /** Inserts one send_status row, with correlation id {@code corr-} plus the event id. */
     private void insert(
             String id, String service, String status, String reason, Instant created, Instant updated) {
         jdbc.update(
@@ -292,25 +349,30 @@ class StatusApiTest {
                 id, service, "corr-" + id, status, reason, at(created), at(updated));
     }
 
+    /** UTC offset time for a status timestamp column. */
     private static OffsetDateTime at(Instant instant) {
         return OffsetDateTime.ofInstant(instant, ZoneOffset.UTC);
     }
 
+    /** Number of send_status rows. */
     private int rows() {
         Integer count = jdbc.queryForObject("SELECT count(*) FROM send_status", Integer.class);
         return count == null ? 0 : count;
     }
 
+    /** Number of send_status rows with this event id. */
     private int count(String id) {
         Integer count = jdbc.queryForObject(
                 "SELECT count(*) FROM send_status WHERE event_id = ?", Integer.class, id);
         return count == null ? 0 : count;
     }
 
+    /** Event ids currently stored, in id order. */
     private java.util.List<String> ids() {
         return jdbc.queryForList("SELECT event_id FROM send_status ORDER BY event_id", String.class);
     }
 
+    /** Runs the advisory-lock statement and expects it to succeed. */
     private static void advisory(Connection connection, String sql) throws Exception {
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, StatusExpiryJob.LOCK_ID);

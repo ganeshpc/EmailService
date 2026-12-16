@@ -10,8 +10,8 @@ import jakarta.mail.internet.MimeMultipart;
 /**
  * JSON events and mailbox helpers shared by the delivery test.
  *
- * <p>Each builder is one scenario from the slice: a valid full-content message,
- * or one broken rule. The event id in the JSON is the Kafka key the test publishes.
+ * <p>Each builder is one scenario: a valid full-content message, or one broken
+ * rule. The event id in the JSON is the Kafka key the test publishes.
  */
 final class EmailEventFixtures {
 

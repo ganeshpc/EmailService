@@ -60,6 +60,7 @@ class TemplateApiTest {
         POSTGRES.start();
     }
 
+    /** Points Spring at Postgres and keeps the Kafka listeners off. */
     @DynamicPropertySource
     static void containers(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
@@ -79,6 +80,10 @@ class TemplateApiTest {
     @Value("${email-service.security.service-name-claim}") private String claim;
     @Value("${email-service.security.audience}") private String audience;
 
+    /**
+     * Scenario: an earlier test may have registered templates.
+     * Expected: no template versions or owners remain.
+     */
     @BeforeEach
     void emptyTemplates() {
         jdbc.update("DELETE FROM template_version");
@@ -271,6 +276,7 @@ class TemplateApiTest {
         assertThat(repository.databaseLoads() - before).isEqualTo(1);
     }
 
+    /** Waits for the other registrant, then returns the owner or {@code taken}. */
     private String claim(String service, String id, CyclicBarrier barrier, TemplateDraft draft) throws Exception {
         barrier.await(5, TimeUnit.SECONDS);
         try {
@@ -281,6 +287,7 @@ class TemplateApiTest {
         }
     }
 
+    /** Posts one template version and expects 201. */
     private void postVersion(String auth, String id, String subject, String html, List<String> vars) throws Exception {
         http.perform(post("/templates/" + id + "/versions").header("Authorization", auth)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -288,11 +295,13 @@ class TemplateApiTest {
                 .andExpect(status().isCreated());
     }
 
+    /** JSON for a subject, HTML body, and required variables. */
     private String body(String subject, String html, List<String> vars) throws Exception {
         return mapper.writeValueAsString(Map.of(
                 "subject", subject, "bodyHtml", html, "requiredVariables", vars));
     }
 
+    /** Authorization header for a short-lived token of this service. */
     private String bearer(String service) {
         return "Bearer " + ApiTokens.sign(
                 secret, claim, service, Instant.now().plus(Duration.ofMinutes(5)), true, audience);

@@ -41,6 +41,12 @@ class AttachmentTypeIntegrityTest {
             "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753"
                     + "de0000000c4944415408d763f8cfc00000000300010005fe02fe0000000049454e44ae426082");
 
+    /**
+     * Scenario: plain text, CSV, a PNG whose signature contains CR LF, and a PDF are sent
+     * with declared types.
+     * Expected: each part's Content-Type starts with the declared type, and the decoded
+     * bytes match the file SHA-256.
+     */
     @Test
     void declaredTypesArriveByteForByte() throws Exception {
         Map<String, byte[]> files = new LinkedHashMap<>();
@@ -89,6 +95,7 @@ class AttachmentTypeIntegrityTest {
         }
     }
 
+    /** Full-content event the typed attachments are sent with. */
     private static EmailContent content() {
         return new EmailContent(
                 "types-1", "order-service", null, null,
@@ -96,6 +103,7 @@ class AttachmentTypeIntegrityTest {
                 "Types", "<p>Hi</p>", null, "normal", List.of(), null, null, null);
     }
 
+    /** UTF-8 text plus one trailing byte that is not a newline. */
     private static byte[] bytes(String text, int trailing) {
         byte[] prefix = text.getBytes(StandardCharsets.UTF_8);
         byte[] all = new byte[prefix.length + 1];
@@ -104,11 +112,13 @@ class AttachmentTypeIntegrityTest {
         return all;
     }
 
+    /** Parses a captured LF message as MIME, restoring CRLF first. */
     private static MimeMessage parse(String lfMessage) throws Exception {
         byte[] raw = lfMessage.replace("\n", "\r\n").getBytes(StandardCharsets.ISO_8859_1);
         return new MimeMessage(Session.getInstance(new Properties()), new ByteArrayInputStream(raw));
     }
 
+    /** File name to body part for the message's attachments. */
     private static Map<String, BodyPart> parts(MimeMessage message) throws Exception {
         Map<String, BodyPart> found = new LinkedHashMap<>();
         if (message.getContent() instanceof MimeMultipart multi) {
@@ -117,6 +127,7 @@ class AttachmentTypeIntegrityTest {
         return found;
     }
 
+    /** Indexes named MIME parts, including parts nested in another multipart. */
     private static void collect(MimeMultipart multi, Map<String, BodyPart> found) throws Exception {
         for (int i = 0; i < multi.getCount(); i++) {
             BodyPart part = multi.getBodyPart(i);
@@ -128,10 +139,12 @@ class AttachmentTypeIntegrityTest {
         }
     }
 
+    /** SHA-256 hex of these bytes. */
     private static String sha(byte[] body) throws Exception {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(body));
     }
 
+    /** Deletes a temp directory after the assertions have run. */
     private static void delete(Path dir) throws Exception {
         try (var walk = Files.walk(dir)) {
             walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {

@@ -101,8 +101,9 @@ class FailureClassifierTest {
 
     /**
      * Scenario: the server replied 550 for a policy reason, not one address.
-     * Expected: permanent, dead letter, and a circuit-breaker signal. A 5xx on every
-     * email is the systemic case slice 3 will notice. This one email is still permanent.
+     * Expected: permanent, dead letter, and a circuit-breaker signal. A 5xx reply is
+     * what the circuit breaker counts. This test still classifies one email; opening
+     * the breaker is a separate test, and this email is permanent.
      */
     @Test
     void smtp5xxIsPermanent() {
@@ -221,10 +222,12 @@ class FailureClassifierTest {
         assertThat(result.kind()).isEqualTo(FailureKind.CONNECTION);
     }
 
+    /** Wraps a mail exception the way the sender library does. */
     private static RuntimeException wrap(Exception cause) {
         return new RuntimeException("wrapped by the mail library", cause);
     }
 
+    /** An SMTP DATA failure with this reply code and message. */
     private static SMTPSendFailedException smtp(int code, String message) {
         return new SMTPSendFailedException("DATA", code, message, null, null, null, null);
     }

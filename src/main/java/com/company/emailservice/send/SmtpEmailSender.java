@@ -41,9 +41,9 @@ public class SmtpEmailSender {
      * Sends the message. The HTML has already been sanitized by the caller.
      *
      * <p>A missing {@code from} becomes the configured default. The publisher's
-     * address is used as-is when they set one; the service does not check an
-     * allow-list (the design leaves that to the mail server, which would reject a
-     * disallowed sender as a permanent failure in a later slice).
+     * address is used as-is when they set one. The service does not keep an
+     * allow-list. A mail server that rejects the from address does so as a normal
+     * permanent SMTP failure, which the classifier already handles.
      *
      * @param content validated full-content event
      * @param sanitizedHtml HTML body with scripts and event handlers removed

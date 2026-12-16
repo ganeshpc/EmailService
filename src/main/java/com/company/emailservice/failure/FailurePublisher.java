@@ -36,6 +36,8 @@ import org.springframework.stereotype.Component;
  * after the broker accepted the publish and before the offset commit can publish
  * a duplicate to the retry topic or the DLT. That duplicate is visible and safe.
  * Losing the event, or dead-lettering one we could not publish, is not.
+ *
+ * <p>See docs/concepts.md, "The dead letter topic".
  */
 @Component
 public class FailurePublisher {
@@ -192,6 +194,7 @@ public class FailurePublisher {
         return "normal";
     }
 
+    /** Retry and dead-letter headers. The JSON body stays the publisher's event. */
     private static Headers failureHeaders(int attempt, String originalTopic, ClassifiedFailure failure) {
         Headers headers = new RecordHeaders();
         headers.add(FailureHeaders.ATTEMPT, FailureHeaders.utf8(Integer.toString(attempt)));

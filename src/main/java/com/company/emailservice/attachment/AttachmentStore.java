@@ -51,6 +51,8 @@ import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
  * <p>S3 errors, including a missing object and access denied, are
  * {@link ObjectStorageException} (temporary). The publisher may upload after
  * the event. See that class for the decision.
+ *
+ * <p>See docs/concepts.md, "The claim check pattern".
  */
 @Component
 public class AttachmentStore {
@@ -238,6 +240,7 @@ public class AttachmentStore {
         return true;
     }
 
+    /** Rejects another bucket or a key outside the publisher prefix before any S3 call. */
     private void rejectForeign(AttachmentRef ref, String sourceService) {
         if (!settings.getBucket().equals(ref.bucket())) {
             throw new AttachmentRejectedException(
@@ -250,6 +253,7 @@ public class AttachmentStore {
         }
     }
 
+    /** Reads the object size so the caps are applied before any body bytes are downloaded. */
     private long headSize(AttachmentRef ref) {
         metadataReads.increment();
         try {
@@ -269,6 +273,7 @@ public class AttachmentStore {
         }
     }
 
+    /** Streams one object into a temp file under the remaining cap and deletes that file if the copy fails. */
     private StoredAttachment download(AttachmentRef ref, long expected, long running, long maxFile, long maxTotal) {
         long room = Math.min(maxFile, maxTotal - running);
         downloads.increment();
@@ -307,6 +312,7 @@ public class AttachmentStore {
                 AttachmentNames.contentType(ref.contentType()));
     }
 
+    /** Removes a partial temp file; a delete failure is logged and does not replace the original error. */
     private static void deletePath(Path path) {
         try {
             Files.deleteIfExists(path);

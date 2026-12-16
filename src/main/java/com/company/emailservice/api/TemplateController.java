@@ -81,8 +81,9 @@ public class TemplateController {
      * optional {@code bodyText}, and {@code requiredVariables}. The caller is
      * the token's service name. Output: 201, the new version, and
      * {@code Location: /templates/{id}/versions/{version}}. Errors: 400 when the
-     * id, the sizes, the variable list, or the template text is rejected; 401
-     * with no usable token; 409 when another service already owns the id.
+     * id, the sizes, the variable list, or the template text is rejected, or the
+     * service name is longer than 64 characters; 401 with no usable token; 409
+     * when another service already owns the id.
      *
      * @param templateId slug to claim or extend
      * @param body the version to store
@@ -122,9 +123,9 @@ public class TemplateController {
      * Reads one version. Owner only.
      *
      * <p>Input: path id and version. Output: the stored template, including the
-     * subject and bodies as registered, not rendered. Errors: 400 for a bad id
-     * or a version below 1; 401; 404 for a missing version or another service's
-     * template (same body either way).
+     * subject and bodies as registered, not rendered. Errors: 400 for a bad id,
+     * a version below 1, or a service name longer than 64 characters; 401; 404
+     * for a missing version or another service's template (same body either way).
      *
      * @param templateId template id
      * @param version version number
@@ -144,9 +145,10 @@ public class TemplateController {
      * they would be sent. Nothing is mailed.
      *
      * <p>Input: path id and version, and {@code {"data": { ... }}}. Output:
-     * {@code subject}, {@code bodyHtml} and {@code bodyText}. Errors: 400 listing
-     * the missing required names, or when the rendered subject or body is
-     * rejected; 401; 404 for a missing version or another service's template.
+     * {@code subject}, {@code bodyHtml} and {@code bodyText}. Errors: 400 for a
+     * bad id, a version below 1, a service name longer than 64 characters, a
+     * missing required name, or a rejected rendered subject or body; 401; 404
+     * for a missing version or another service's template.
      *
      * @param templateId template id
      * @param version version number
@@ -189,6 +191,7 @@ public class TemplateController {
         return stored;
     }
 
+    /** Caller from the token; a name over 64 characters cannot fit {@code owning_service}. */
     private static String service(Authentication authentication) {
         String name = authentication.getName();
         if (name.length() > 64) {

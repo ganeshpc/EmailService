@@ -1,4 +1,4 @@
-# Local dependencies for every slice. The app itself runs on the host:
+# Local dependencies for the email service. The app itself runs on the host:
 #   ./mvnw spring-boot:run -Dspring-boot.run.profiles=local
 # Kafka is one KRaft process (broker and controller together), no ZooKeeper.
 

@@ -5,9 +5,9 @@ package com.company.emailservice.failure;
  *
  * <p>The bucket is what the processor acts on. The kind is the finer label stored
  * in the Kafka header and the log, so a person reading the dead letter topic can
- * see why the bucket was chosen. Later slices add storage and template failures by
- * throwing {@link ObjectStorageException} and {@link TemplateException}; both kinds
- * already have a bucket here.
+ * see why the bucket was chosen. A storage failure is an
+ * {@link ObjectStorageException} and a template failure is a
+ * {@link TemplateException}; both are classified here.
  */
 public enum FailureKind {
 
@@ -17,7 +17,7 @@ public enum FailureKind {
     /** The TCP connection failed or the server did not answer in time. */
     CONNECTION,
 
-    /** Object storage (S3) could not be read. Raised by the attachment slice. */
+    /** Object storage (S3) could not be read. The attachment download raises this. */
     STORAGE,
 
     /** SMTP reply code 500-599 that is not a rejected recipient. */

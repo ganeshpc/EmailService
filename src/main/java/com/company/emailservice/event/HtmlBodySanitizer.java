@@ -22,6 +22,9 @@ import org.springframework.stereotype.Component;
  * allow-list. Triple braces skip the escape. This sanitizer still runs on the
  * finished HTML, so a {@code <script>} in that value is removed. Full-content
  * HTML, which the publisher already wrote, takes only this path.
+ *
+ * <p>Escaping is Handlebars in {@link com.company.emailservice.template.TemplateEngine};
+ * this class is the sanitizer. See docs/concepts.md, "HTML escaping and sanitizing".
  */
 @Component
 public class HtmlBodySanitizer {

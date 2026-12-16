@@ -44,6 +44,7 @@ public class TraceSampling {
         return name.startsWith("task ") || name.startsWith("tasks.scheduled");
     }
 
+    /** HTTP path when this observation is a request, or null so a Kafka span is kept. */
     private static String requestPath(io.micrometer.observation.Observation.Context context) {
         if (context instanceof ServerRequestObservationContext server) {
             return server.getCarrier().getRequestURI();

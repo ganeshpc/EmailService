@@ -112,6 +112,7 @@ public class AlertPublisher {
         publish("dead letter", text);
     }
 
+    /** Sends one alert off the listener thread; an SNS failure is logged, not thrown. */
     private void publish(String subject, String text) {
         if (!enabled() || text == null) {
             return;
@@ -126,6 +127,7 @@ public class AlertPublisher {
         });
     }
 
+    /** False when no topic ARN is set, so publishing stays a no-op. */
     private boolean enabled() {
         return settings.getAlertTopicArn() != null && !settings.getAlertTopicArn().isBlank();
     }

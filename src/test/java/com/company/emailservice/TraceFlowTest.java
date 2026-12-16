@@ -60,6 +60,7 @@ class TraceFlowTest {
         POSTGRES.start();
     }
 
+    /** Points Spring at Kafka, Postgres, and the scripted SMTP server. */
     @DynamicPropertySource
     static void containers(DynamicPropertyRegistry registry) {
         registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
@@ -79,6 +80,10 @@ class TraceFlowTest {
     @Autowired private EmailServiceProperties properties;
     @Autowired private TemplateRepository templates;
 
+    /**
+     * Scenario: an earlier test may have left spans, SMTP failures, or template rows.
+     * Expected: the capture list and SMTP script are clear, and order-shipped is registered again.
+     */
     @BeforeEach
     void reset() {
         Capture.seen.clear();
@@ -89,6 +94,7 @@ class TraceFlowTest {
                 "Order {{orderNumber}}", "<p>{{name}}</p>", null, List.of("orderNumber", "name")));
     }
 
+    /** Closes the scripted SMTP server. */
     @AfterAll
     static void stopSmtp() {
         SMTP.close();
@@ -146,6 +152,7 @@ class TraceFlowTest {
         }
     }
 
+    /** Template-mode JSON for this event id, using the registered order-shipped template. */
     private static String event(String id) {
         return """
                 {"eventId":"%s","sourceService":"order-service","schemaVersion":1,"correlationId":"order-1042",
@@ -154,6 +161,7 @@ class TraceFlowTest {
                 """.formatted(id);
     }
 
+    /** Status of this event, or null when the row is not there yet. */
     private String status(String id) {
         List<String> rows = jdbc.query(
                 "SELECT status FROM send_status WHERE event_id = ?", (rs, row) -> rs.getString(1), id);
@@ -165,6 +173,7 @@ class TraceFlowTest {
     static class Capture {
         static final List<Seen> seen = new CopyOnWriteArrayList<>();
 
+        /** Records each observation name and trace id when its scope opens. */
         @Bean
         ObservationRegistryCustomizer capture() {
             return registry -> registry.observationConfig().observationHandler(new ObservationHandler<Observation.Context>() {
@@ -187,11 +196,13 @@ class TraceFlowTest {
             });
         }
 
+        /** Local name for Boot's observation-registry customizer. */
         @FunctionalInterface
         interface ObservationRegistryCustomizer extends org.springframework.boot.actuate.autoconfigure.observation.ObservationRegistryCustomizer<ObservationRegistry> {
         }
     }
 
+    /** An observation name and the trace id current when it opened. */
     record Seen(String name, String traceId) {
     }
 }

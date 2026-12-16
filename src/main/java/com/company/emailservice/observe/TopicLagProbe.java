@@ -75,6 +75,7 @@ public class TopicLagProbe {
         }
     }
 
+    /** Writes one topic's lag, and leaves the previous gauge when that read fails. */
     private void setLag(AdminClient admin, String group, String topic, java.util.function.LongConsumer gauge) {
         try {
             gauge.accept(lag(admin, group, topic));
@@ -83,6 +84,7 @@ public class TopicLagProbe {
         }
     }
 
+    /** How far the group is behind: end offset minus commit, summed across partitions. */
     private static long lag(AdminClient admin, String group, String topic) throws Exception {
         Map<TopicPartition, OffsetSpec> ends = new java.util.HashMap<>();
         for (var info : admin.describeTopics(java.util.List.of(topic)).allTopicNames().get().get(topic).partitions()) {

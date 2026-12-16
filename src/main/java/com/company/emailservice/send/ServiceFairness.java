@@ -24,6 +24,8 @@ import org.springframework.stereotype.Component;
  * contention, so a password reset does not cut a bulk sender down to half.
  * A high publisher that floods still has first claim on permits, which is the
  * priority rule, and operators take its Kafka write access away if that is wrong.
+ *
+ * <p>See docs/concepts.md, "Fairness deferral".
  */
 @Component
 public class ServiceFairness {
@@ -149,11 +151,13 @@ public class ServiceFairness {
         return Math.max(1L, (plan.ratePerSecond() * windowMs) / 1000L);
     }
 
+    /** This service's fraction of the window: its override, or the default share. */
     private double shareOf(String service) {
         Double override = settings.getShares().get(service);
         return override == null ? settings.getDefaultShare() : override;
     }
 
+    /** Clears the counts when the clock enters a new window, so old sends do not carry over. */
     private void roll() {
         long windowMs = Math.max(1L, settings.getWindow().toMillis());
         long next = clock.instant().toEpochMilli() / windowMs;
@@ -163,6 +167,7 @@ public class ServiceFairness {
         }
     }
 
+    /** Rejects a share outside {@code (0, 1]} at startup, before it can skew the window. */
     private static void checkShare(double share, String who) {
         if (Double.isNaN(share) || share <= 0d || share > 1d) {
             throw new IllegalStateException(
@@ -170,6 +175,7 @@ public class ServiceFairness {
         }
     }
 
+    /** True when the publisher name is absent, so those events share the {@code unknown} count. */
     private static boolean blank(String value) {
         return value == null || value.isBlank();
     }

@@ -22,6 +22,10 @@ import org.springframework.context.annotation.Import;
  */
 class ProductionSecurityFailsTest {
 
+    /**
+     * Scenario: startup has an empty dev HMAC secret and no issuer.
+     * Expected: the context fails, and the failure text says JWT is not configured.
+     */
     @Test
     void defaultConfigurationFailsWithoutAnIssuer() {
         ConfigurableApplicationContext context = null;
@@ -43,6 +47,10 @@ class ProductionSecurityFailsTest {
         assertThat(messages(thrown)).contains("JWT is not configured");
     }
 
+    /**
+     * Scenario: an issuer is set and the audience is blank.
+     * Expected: startup fails because email-service.security.audience must be set.
+     */
     @Test
     void productionIssuerWithoutAudienceFailsStartup() {
         assertThat(failure(
@@ -54,6 +62,10 @@ class ProductionSecurityFailsTest {
                 .contains("email-service.security.audience must be set");
     }
 
+    /**
+     * Scenario: a JWK-set URI is set and the issuer URI is blank.
+     * Expected: startup fails because issuer-uri must be set.
+     */
     @Test
     void jwkSetWithoutIssuerFailsStartup() {
         assertThat(failure(
@@ -66,6 +78,11 @@ class ProductionSecurityFailsTest {
                 .contains("issuer-uri must be set");
     }
 
+    /**
+     * Scenario: the issuer URI is an unreachable address and the audience is set.
+     * Expected: startup still completes with an active context, so discovery against
+     * that address is not required before the application is up.
+     */
     @Test
     void issuerDiscoveryDoesNotRunAtStartup() {
         ConfigurableApplicationContext context = null;
@@ -85,6 +102,7 @@ class ProductionSecurityFailsTest {
         }
     }
 
+    /** Starts the probe, expects it to fail, and returns the failure text. */
     private static String failure(String... args) {
         ConfigurableApplicationContext context = null;
         Throwable thrown = null;
@@ -101,6 +119,7 @@ class ProductionSecurityFailsTest {
         return messages(thrown);
     }
 
+    /** Joins this throwable's message with the messages of its causes. */
     private static String messages(Throwable thrown) {
         StringBuilder text = new StringBuilder();
         Throwable current = thrown;

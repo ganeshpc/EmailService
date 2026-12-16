@@ -31,6 +31,8 @@ import org.springframework.transaction.annotation.Transactional;
  * version insert commit together, so a failed registration does not leave an
  * id claimed with no version. {@link #databaseLoads} counts {@link #find} calls
  * so a test can show the render cache absorbed the second read.
+ *
+ * <p>See docs/concepts.md, "Template versioning and immutability".
  */
 @Repository
 public class TemplateRepository {
@@ -133,6 +135,7 @@ public class TemplateRepository {
         return loads.get();
     }
 
+    /** JSON for the variable column. A failure here is a bug, not a bad request. */
     private String variables(List<String> names) {
         try {
             return objectMapper.writeValueAsString(names);
@@ -141,6 +144,7 @@ public class TemplateRepository {
         }
     }
 
+    /** One stored version, including its owner and the declared variable names. */
     private StoredTemplate map(ResultSet rs, int row) throws SQLException {
         List<String> names;
         try {

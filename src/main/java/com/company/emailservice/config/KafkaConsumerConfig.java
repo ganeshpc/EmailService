@@ -31,6 +31,9 @@ import org.springframework.util.backoff.FixedBackOff;
  * <p>The retry listener has its own factory that fetches one record per poll. A
  * not-yet-due record is left uncommitted. If a later record from the same poll were
  * acknowledged, Kafka would skip the one still waiting.
+ *
+ * <p>See docs/concepts.md, "Kafka topics, partitions, consumer groups, and offset commits"
+ * and "Trace context in Kafka headers".
  */
 @Configuration
 public class KafkaConsumerConfig {

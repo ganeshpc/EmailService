@@ -132,6 +132,7 @@ public class TemplateRules {
         return List.copyOf(requiredVariables);
     }
 
+    /** Shortens a rejected name so the error text stays one short line. */
     private static String clip(String name) {
         if (name == null) {
             return "";

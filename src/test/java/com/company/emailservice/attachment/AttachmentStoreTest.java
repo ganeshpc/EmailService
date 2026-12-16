@@ -55,6 +55,10 @@ class AttachmentStoreTest {
         store.prepareTempDir();
     }
 
+    /**
+     * Scenario: the test left files in its temp directory.
+     * Expected: those files and the directory are deleted.
+     */
     @AfterEach
     void removeDir() throws Exception {
         try (var walk = Files.walk(dir)) {
@@ -244,6 +248,7 @@ class AttachmentStoreTest {
         assertThat(files.get(0).file()).doesNotExist();
     }
 
+    /** Attachment settings that use this temp directory and the test bucket. */
     private static AttachmentSettings settings(Path dir) {
         AttachmentSettings settings = new AttachmentSettings();
         settings.setTempDir(dir.toString());
@@ -251,19 +256,23 @@ class AttachmentStoreTest {
         return settings;
     }
 
+    /** An attachment reference with a fixed name and type. */
     private static AttachmentRef ref(String bucket, String key, Long size) {
         return new AttachmentRef(bucket, key, "note.txt", "text/plain", size);
     }
 
+    /** A head response whose content length is this size. */
     private static HeadObjectResponse head(long size) {
         return HeadObjectResponse.builder().contentLength(size).build();
     }
 
+    /** An object body stream of these bytes. */
     private static ResponseInputStream<GetObjectResponse> body(byte[] bytes) {
         return new ResponseInputStream<>(
                 GetObjectResponse.builder().build(), AbortableInputStream.create(new ByteArrayInputStream(bytes)));
     }
 
+    /** How many {@code es-att-} files remain in the temp directory. */
     private int leftovers() {
         try (var files = Files.newDirectoryStream(dir, "es-att-*")) {
             int count = 0;

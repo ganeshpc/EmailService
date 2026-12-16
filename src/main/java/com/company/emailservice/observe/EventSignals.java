@@ -131,10 +131,12 @@ public class EventSignals {
         log.atInfo().setMessage("no-permit").log();
     }
 
+    /** Masks addresses before a reason is written to the log. */
     private static String safe(String reason) {
         return EmailAddressMasker.maskEmailsIn(reason);
     }
 
+    /** SMTP reply code for the log line, or a dash when the failure had none. */
     private static String reply(ClassifiedFailure failure) {
         return failure.smtpReplyCode() == null ? "-" : failure.smtpReplyCode().toString();
     }

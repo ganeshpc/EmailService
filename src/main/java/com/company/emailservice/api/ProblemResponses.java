@@ -14,6 +14,7 @@ import org.springframework.http.ProblemDetail;
  */
 public final class ProblemResponses {
 
+    /** Not constructed; {@link #body} is static. */
     private ProblemResponses() {
     }
 

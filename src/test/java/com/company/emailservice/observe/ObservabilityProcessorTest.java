@@ -60,6 +60,10 @@ class ObservabilityProcessorTest {
     private SendStatusRepository statuses;
     private TemplateRenderer templates;
 
+    /**
+     * Scenario: each test needs a fresh processor, log capture, and meter registry.
+     * Expected: logs are attached, a claim succeeds, and template render returns a fixed body.
+     */
     @BeforeEach
     void setUp() {
         logs = new ListAppender<>();
@@ -97,6 +101,10 @@ class ObservabilityProcessorTest {
                 ObservationRegistry.create());
     }
 
+    /**
+     * Scenario: the test attached log appenders and may have left MDC values.
+     * Expected: those appenders are removed and MDC is clear.
+     */
     @AfterEach
     void detach() {
         ((Logger) LoggerFactory.getLogger(EventSignals.class)).detachAppender(logs);
@@ -201,14 +209,17 @@ class ObservabilityProcessorTest {
         assertThat(capped.get("email.send.failure.rate").gauge().value()).isEqualTo(25.0);
     }
 
+    /** The first captured log event with this message. */
     private ILoggingEvent line(String message) {
         return logs.list.stream().filter(event -> message.equals(event.getMessage())).findFirst().orElseThrow();
     }
 
+    /** Messages of the captured log events. */
     private List<String> messages() {
         return logs.list.stream().map(ILoggingEvent::getMessage).toList();
     }
 
+    /** A full-content event whose HTML body is this text. */
     private static String full(String id, String body) {
         return """
                 {"eventId":"%s","sourceService":"order-service","schemaVersion":1,"correlationId":"order-1042",
@@ -216,6 +227,7 @@ class ObservabilityProcessorTest {
                 """.formatted(id, ADDRESS, body);
     }
 
+    /** A template-mode event whose data name is this text. */
     private static String template(String id, String service, String data) {
         return """
                 {"eventId":"%s","sourceService":"%s","schemaVersion":1,"correlationId":"order-1042",

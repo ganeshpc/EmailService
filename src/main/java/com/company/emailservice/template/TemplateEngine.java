@@ -39,6 +39,9 @@ import org.springframework.stereotype.Component;
  * {@link #renderPlain} does not escape, because a subject and a text part are
  * not HTML. A {@code <} in a name would otherwise become {@code &lt;} in the
  * subject line.
+ *
+ * <p>See docs/concepts.md, "HTML escaping and sanitizing": this class escapes,
+ * and {@link com.company.emailservice.event.HtmlBodySanitizer} sanitizes.
  */
 @Component
 public class TemplateEngine {
@@ -159,12 +162,14 @@ public class TemplateEngine {
         return handlebars;
     }
 
+    /** Throws if a banned helper runs, so a missed scan still cannot do the library's work. */
     private static Helper<Object> refused(String name) {
         return (context, options) -> {
             throw new IllegalStateException("helper is not allowed: " + name);
         };
     }
 
+    /** Stand-in for the inline decorator, so it cannot pull in another template. */
     private static Decorator refusedDecorator() {
         return (fn, options) -> {
             throw new IllegalStateException("decorators are not allowed");
@@ -189,41 +194,46 @@ public class TemplateEngine {
      */
     private static final class RefusingLoader implements TemplateLoader {
 
+        /** Refuses the read a partial would make, so nothing is loaded from classpath or disk. */
         @Override
         public TemplateSource sourceAt(String location) {
             throw new IllegalStateException("partials are not allowed");
         }
 
+        /** Returns the name unchanged, because this loader never maps it to a file. */
         @Override
         public String resolve(String location) {
             return location;
         }
 
+        /** Empty. A prefix would be a directory, and this loader has no files. */
         @Override
         public String getPrefix() {
             return "";
         }
 
+        /** Empty, so a partial name cannot gain a suffix and become a file path. */
         @Override
         public String getSuffix() {
             return "";
         }
 
+        /** Ignored. There is no directory for a prefix to point at. */
         @Override
         public void setPrefix(String prefix) {
-            // No files, so a prefix would not point anywhere.
         }
 
+        /** Ignored. There is no file type for a suffix to add. */
         @Override
         public void setSuffix(String suffix) {
-            // No files, so a suffix would not point anywhere.
         }
 
+        /** Ignored. Nothing is read, so a charset would change nothing. */
         @Override
         public void setCharset(Charset charset) {
-            // Nothing is read.
         }
 
+        /** Satisfies the interface. No template bytes are decoded. */
         @Override
         public Charset getCharset() {
             return StandardCharsets.UTF_8;

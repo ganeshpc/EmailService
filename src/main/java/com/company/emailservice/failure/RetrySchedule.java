@@ -17,6 +17,8 @@ import org.springframework.stereotype.Component;
  * {@code delay * (1 ± jitterRatio)} so retries of one outage do not stampede.
  * The due time is written into a header. The retry consumer waits until that
  * instant without sleeping inside the poll loop.
+ *
+ * <p>See docs/concepts.md, "Retry topics, backoff, and jitter".
  */
 @Component
 public class RetrySchedule {

@@ -45,6 +45,7 @@ public class EmailServiceProperties {
 
     /**
      * Kafka topics this service shares with publishers.
+     * See docs/concepts.md, "Kafka topics, partitions, consumer groups, and offset commits".
      *
      * <p>A consumer group is a set of processes that share the work of one topic.
      * Kafka splits a topic into partitions (ordered logs). Inside one group, each
@@ -82,15 +83,16 @@ public class EmailServiceProperties {
         public String retry5m = "email.retry.5m";
 
         /**
-         * Last retry delay, 1 hour. After this one fails, the event goes to {@link #dlt}.
-         * Default {@code email.retry.1h}.
+         * Last retry delay, 1 hour. This service produces a temporary failure here and
+         * consumes it after the delay, as with {@link #retry30s}. After this one fails,
+         * the event goes to {@link #dlt}. Default {@code email.retry.1h}.
          */
         public String retry1h = "email.retry.1h";
 
         /**
          * Dead letter topic: events that failed permanently or exhausted retries.
-         * People inspect and replay it. Nothing consumes it automatically.
-         * Default {@code email.dlt}.
+         * This service produces to it. People inspect and replay it. Nothing consumes
+         * it automatically. Default {@code email.dlt}.
          */
         public String dlt = "email.dlt";
 
@@ -248,7 +250,6 @@ public class EmailServiceProperties {
         public String getFromAddress() { return fromAddress; }
         /** @param fromAddress default From address from configuration */
         public void setFromAddress(String fromAddress) { this.fromAddress = fromAddress; }
-        /** @return the maximum pooled SMTP connections for this process */
         /** @return the TCP connect timeout */
         public Duration getConnectTimeout() { return connectTimeout; }
         /** @param connectTimeout connect timeout from configuration */

@@ -26,17 +26,18 @@ import org.springframework.stereotype.Component;
  * starting with 5 (a "5xx" reply) means the server rejected the message and will
  * reject it again if nothing about the message changes: no such recipient, or a
  * policy refusal. Retrying that message only repeats the rejection, so it is
- * permanent.
+ * permanent. See docs/concepts.md, "SMTP 4xx and 5xx replies".
  *
  * <p>The walk looks at the whole cause chain because Simple Java Mail wraps the
  * Jakarta Mail exception. Reply codes are read from {@code getReturnCode()} on
  * whatever Angus or com.sun class is in the chain, so this class does not import
  * either SMTP implementation.
  *
- * <p>Slice 3's circuit breaker counts {@link ClassifiedFailure#circuitBreakerSignal()}.
- * This class does not open the breaker. One connection error is still a retry.
- * "The mail server is refusing every email" is a rate of those signals, not a
- * different bucket for a single event.
+ * <p>The circuit breaker in {@code ProtectedSend} counts
+ * {@link ClassifiedFailure#circuitBreakerSignal()}. This class does not open the
+ * breaker. One connection error is still a retry. "The mail server is refusing
+ * every email" is a rate of those signals, not a different bucket for a single
+ * event.
  */
 @Component
 public class FailureClassifier {
@@ -170,11 +171,13 @@ public class FailureClassifier {
         return result(FailureBucket.UNKNOWN, FailureKind.UNKNOWN, reason, code, false);
     }
 
+    /** Masks addresses and caps the reason before it is stored or logged. */
     private static ClassifiedFailure result(
             FailureBucket bucket, FailureKind kind, String reason, Integer code, boolean signal) {
         return new ClassifiedFailure(bucket, kind, cap(EmailAddressMasker.maskEmailsIn(reason)), code, signal);
     }
 
+    /** One bad address, so a 5xx is that recipient and does not raise the breaker signal. */
     private static boolean isAddressLevel(Throwable current, String simple) {
         if (simple.contains("AddressFailed") || simple.contains("SenderFailed") || current instanceof AddressException) {
             return true;
@@ -187,6 +190,7 @@ public class FailureClassifier {
         return false;
     }
 
+    /** A connect, timeout, or socket failure: temporary, and counted by the breaker. */
     private static boolean isConnectionType(Throwable current, String simple) {
         return "MailConnectException".equals(simple)
                 || "SocketConnectException".equals(simple)
@@ -209,6 +213,7 @@ public class FailureClassifier {
                 || "AmazonS3Exception".equals(simple);
     }
 
+    /** Reply text that names one recipient, so a 5xx is not treated as the server being down. */
     private static boolean recipientText(String message) {
         String lower = message.toLowerCase(Locale.ROOT);
         return lower.contains("recipient rejected")
@@ -219,6 +224,7 @@ public class FailureClassifier {
                 || lower.contains("address rejected");
     }
 
+    /** Message text for a dropped connection, when the wrapper type itself is not one. */
     private static boolean connectionText(String message) {
         String lower = message.toLowerCase(Locale.ROOT);
         return lower.contains("timed out")
@@ -234,6 +240,7 @@ public class FailureClassifier {
                 || lower.contains("reset by peer");
     }
 
+    /** SMTP reply code via {@code getReturnCode}, so neither Angus nor com.sun is imported. */
     private static Integer returnCode(Throwable current) {
         try {
             Method method = current.getClass().getMethod("getReturnCode");
@@ -246,6 +253,7 @@ public class FailureClassifier {
         }
     }
 
+    /** Deepest non-blank message, the server text rather than a wrapper's. */
     private static String deepestMessage(List<Throwable> chain) {
         String message = null;
         for (Throwable current : chain) {
@@ -259,6 +267,7 @@ public class FailureClassifier {
         return message;
     }
 
+    /** Causes, stopping at a cycle or at eight, so a wrapped SMTP error is still seen. */
     private static List<Throwable> chain(Throwable failure) {
         List<Throwable> chain = new ArrayList<>();
         IdentityHashMap<Throwable, Boolean> seen = new IdentityHashMap<>();
@@ -270,6 +279,7 @@ public class FailureClassifier {
         return chain;
     }
 
+    /** Limits the reason so a long server message cannot fill a header or a status row. */
     private static String cap(String reason) {
         if (reason.length() <= MAX_REASON) {
             return reason;

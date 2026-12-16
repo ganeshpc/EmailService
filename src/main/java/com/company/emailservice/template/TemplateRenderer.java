@@ -62,6 +62,7 @@ public class TemplateRenderer {
         this.properties = properties;
         int maxEntries = settings.getCacheSize();
         this.cache = Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+            /** Drops the least recently used version once the cache is past its cap. */
             @Override
             protected boolean removeEldestEntry(Map.Entry<Key, StoredTemplate> eldest) {
                 return size() > maxEntries;
@@ -144,6 +145,7 @@ public class TemplateRenderer {
         return loaded;
     }
 
+    /** Renders a subject or text part, and turns a rejected template into a permanent failure. */
     private String applyPlain(String source, Map<String, Object> data) {
         try {
             return engine.renderPlain(source, data);
@@ -152,6 +154,7 @@ public class TemplateRenderer {
         }
     }
 
+    /** Renders the HTML part, and turns a rejected template into a permanent failure. */
     private String applyHtml(String source, Map<String, Object> data) {
         try {
             return engine.renderHtml(source, data);
@@ -160,6 +163,7 @@ public class TemplateRenderer {
         }
     }
 
+    /** Required names the event omitted or sent as null, sorted so the reason stays stable. */
     private static List<String> missing(List<String> required, Map<String, Object> data) {
         List<String> missing = new ArrayList<>();
         for (String name : required) {
@@ -171,6 +175,7 @@ public class TemplateRenderer {
         return missing;
     }
 
+    /** Rejects a rendered part over its byte cap, which a retry would not shrink. */
     private static void checkBytes(String what, String value, int max) {
         int bytes = value.getBytes(StandardCharsets.UTF_8).length;
         if (bytes > max) {
@@ -189,6 +194,7 @@ public class TemplateRenderer {
         return flat.length() <= TemplateRules.MAX_ID_LENGTH ? flat : flat.substring(0, TemplateRules.MAX_ID_LENGTH);
     }
 
+    /** Cache key. The version is part of it so a new version does not reuse an older row. */
     private record Key(String templateId, int version) {
     }
 }

@@ -115,6 +115,7 @@ public class StatusExpiryJob implements SchedulingConfigurer {
         return deleted == null ? 0 : deleted;
     }
 
+    /** Takes the advisory lock without waiting, so another instance skips this run. */
     private static boolean tryLock(Connection connection) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement("SELECT pg_try_advisory_lock(?)")) {
             statement.setLong(1, LOCK_ID);
@@ -125,6 +126,7 @@ public class StatusExpiryJob implements SchedulingConfigurer {
         }
     }
 
+    /** Releases this session's advisory lock after the batches finish. */
     private static void unlock(Connection connection) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement("SELECT pg_advisory_unlock(?)")) {
             statement.setLong(1, LOCK_ID);

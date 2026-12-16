@@ -55,6 +55,9 @@ import org.springframework.stereotype.Component;
  * <p>{@link #ensureCapacity} takes the priority. High waiters receive the next
  * permit ahead of normal waiters. The bulkhead below is shared: both priorities
  * together cannot hold more SMTP calls than this instance's connection cap.
+ *
+ * <p>See docs/concepts.md, "The circuit breaker", "The token bucket and
+ * Resilience4j's rate limiter", and "The bulkhead and connection pooling".
  */
 @Component
 public class ProtectedSend implements OutboundMail {

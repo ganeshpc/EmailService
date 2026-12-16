@@ -45,6 +45,7 @@ public final class FailureHeaders {
     /** Epoch millis when the event was published to the dead letter topic. DLT only. */
     public static final String DEAD_LETTERED_AT = "email-dead-lettered-at";
 
+    /** Not constructed. Callers use the names and the static readers. */
     private FailureHeaders() {
         // Constants and header reads only.
     }

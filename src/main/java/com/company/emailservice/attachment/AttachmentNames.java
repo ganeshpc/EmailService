@@ -27,8 +27,8 @@ public final class AttachmentNames {
     /** Keeps a huge name from producing a huge header. Unit: characters. */
     private static final int MAX_NAME = 200;
 
+    /** Not constructed; the file-name and content-type helpers are static. */
     private AttachmentNames() {
-        // Static helpers only.
     }
 
     /**

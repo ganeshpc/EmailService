@@ -174,7 +174,7 @@ class EmailDeliveryTest {
     }
 
     /**
-     * The four rules called out for this slice: missing recipient, both content
+     * The validation rules this test covers: a missing recipient, both content
      * modes at once, more than 50 recipients in total, and a body over 500 KB.
      */
     static Stream<Arguments> invalidEvents() {

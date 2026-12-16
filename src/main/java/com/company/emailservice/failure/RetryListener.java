@@ -80,9 +80,12 @@ public class RetryListener {
     }
 
     /**
-     * One record from any of the three retry topics. The container reads one record
-     * per poll so a later offset in the same batch cannot be committed while this
-     * one is still waiting.
+     * Consumes one record that {@link FailurePublisher} wrote to a retry topic and,
+     * once it is due, republishes it to the main topic. This method does not
+     * sleep: a sleep would block later records on the partition and can exceed
+     * {@code max.poll.interval.ms}, so an early record is paused until its due
+     * time. The container reads one record per poll so a later offset in the same
+     * batch cannot be committed while this one is still waiting.
      *
      * @param record the original event plus the retry headers
      * @param acknowledgment commit handle; called only after the republish is acknowledged
@@ -146,6 +149,7 @@ public class RetryListener {
                 record.partition());
     }
 
+    /** Resumes a paused partition so the uncommitted record is delivered again. */
     private void resume(MessageListenerContainer container, TopicPartition partition) {
         try {
             container.resumePartition(partition);

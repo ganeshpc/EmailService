@@ -48,6 +48,11 @@ class AttachmentHeapTest {
      */
     private static final long HEAP_BOUND = 16L * 1024 * 1024;
 
+    /**
+     * Scenario: three near-10 MB attachments are sent together to an SMTP sink that discards DATA.
+     * Expected: more than one DATA command overlaps, more bytes arrive than the three files,
+     * and heap growth stays under 16 MB.
+     */
     @Test
     void concurrentLargeSendsStayOffTheHeap() throws Exception {
         DiscardSmtp smtp = DiscardSmtp.start();
@@ -124,6 +129,7 @@ class AttachmentHeapTest {
                 .isLessThan(HEAP_BOUND);
     }
 
+    /** Minimal full-content event for one heap send. */
     private static EmailContent content(String id) {
         return new EmailContent(
                 id, "order-service", null, null,
@@ -131,6 +137,7 @@ class AttachmentHeapTest {
                 "Big", "<p>x</p>", null, "normal", List.of(), null, null, null);
     }
 
+    /** Writes this many bytes without holding the whole file in one array. */
     private static void writeSize(Path path, int size) throws IOException {
         byte[] buffer = new byte[8192];
         for (int i = 0; i < buffer.length; i++) {
@@ -162,10 +169,12 @@ class AttachmentHeapTest {
         private final AtomicInteger maxInData = new AtomicInteger();
         private volatile boolean closed;
 
+        /** Holds the already-bound server socket. */
         private DiscardSmtp(ServerSocket server) {
             this.server = server;
         }
 
+        /** Listens on a free loopback port and accepts connections in the background. */
         static DiscardSmtp start() throws IOException {
             ServerSocket socket = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
             DiscardSmtp smtp = new DiscardSmtp(socket);
@@ -175,18 +184,22 @@ class AttachmentHeapTest {
             return smtp;
         }
 
+        /** Port the discard server bound. */
         int port() {
             return server.getLocalPort();
         }
 
+        /** Bytes read while DATA was being discarded. */
         long received() {
             return received.get();
         }
 
+        /** Most DATA commands that were in progress at once. */
         int maxInData() {
             return maxInData.get();
         }
 
+        /** Stops accept threads and closes the server socket. */
         @Override
         public void close() {
             closed = true;
@@ -198,6 +211,7 @@ class AttachmentHeapTest {
             }
         }
 
+        /** Accepts clients until the server is closed. */
         private void acceptLoop() {
             while (!closed) {
                 try {
@@ -211,6 +225,7 @@ class AttachmentHeapTest {
             }
         }
 
+        /** Speaks enough SMTP to accept a message and discard its DATA. */
         private void handle(Socket socket) {
             try (socket) {
                 socket.setSoTimeout(120_000);
@@ -245,6 +260,7 @@ class AttachmentHeapTest {
             }
         }
 
+        /** Counts DATA bytes until the end-of-data marker. */
         private void discardUntilDot(InputStream in) throws IOException {
             byte[] buffer = new byte[8192];
             byte[] end = {'\r', '\n', '.', '\r', '\n'};
@@ -265,6 +281,7 @@ class AttachmentHeapTest {
             }
         }
 
+        /** Reads one command line, keeping at most 512 characters. */
         private static String readLine(InputStream in) throws IOException {
             StringBuilder line = new StringBuilder();
             int b;
@@ -279,6 +296,7 @@ class AttachmentHeapTest {
             return line.toString();
         }
 
+        /** Writes one SMTP reply and flushes it. */
         private static void reply(OutputStream out, String line) throws IOException {
             out.write(line.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
             out.write('\r');

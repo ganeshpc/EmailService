@@ -40,15 +40,17 @@ import org.springframework.util.StringUtils;
 /**
  * JWT resource server for every API except health.
  *
- * <p>Slice 6 adds template endpoints on this same chain. They are authenticated
- * the same way: a bearer token, then the service name from the configured claim.
- * There is no browser session and no cookie, so CSRF does not apply. A CSRF
- * attack rides a cookie the browser attaches on its own. This API has no such cookie.
+ * <p>Template endpoints share this chain. They are authenticated the same way:
+ * a bearer token, then the service name from the configured claim. There is no
+ * browser session and no cookie, so CSRF does not apply. A CSRF attack rides a
+ * cookie the browser attaches on its own. This API has no such cookie.
  *
  * <p>{@code /actuator/health} is open because the load balancer and ECS call it
  * with no token. An open circuit breaker is not part of that health check. ECS
  * would replace the task during a mail outage, and the new task would fail the
- * same way. The process is up. Breaker state is an alert for slice 7, not liveness.
+ * same way. The process is up. Breaker state is an alert, not liveness.
+ *
+ * <p>See docs/concepts.md, "JWT, bearer tokens, and resource servers".
  */
 @Configuration
 @EnableConfigurationProperties({SecuritySettings.class, ObservabilitySettings.class})
@@ -248,6 +250,7 @@ public class ApiSecurityConfig {
         return new JwtAuthenticationToken(jwt, List.of(), service);
     }
 
+    /** Answers 401 and a Bearer challenge when the caller has no usable token. */
     private void unauthorized(
             HttpServletRequest request, HttpServletResponse response, AuthenticationException failure)
             throws java.io.IOException {
@@ -255,6 +258,7 @@ public class ApiSecurityConfig {
         write(request, response, HttpStatus.UNAUTHORIZED, MISSING_TOKEN);
     }
 
+    /** Answers 403 when the caller is authenticated but not allowed to use this path. */
     private void forbidden(
             HttpServletRequest request,
             HttpServletResponse response,
@@ -262,6 +266,7 @@ public class ApiSecurityConfig {
         write(request, response, HttpStatus.FORBIDDEN, "The caller is not allowed to do that.");
     }
 
+    /** Writes the rejection as a problem document, the same shape as other API errors. */
     private void write(HttpServletRequest request, HttpServletResponse response, HttpStatus status, String detail)
             throws java.io.IOException {
         response.setStatus(status.value());

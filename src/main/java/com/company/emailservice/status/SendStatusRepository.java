@@ -31,6 +31,8 @@ import org.springframework.stereotype.Repository;
  * <p>The polling API reads through {@link #findVisible} and {@link #list}. Both
  * are scoped to one source service. The list query filters {@code source_service}
  * then {@code updated_at}, which matches {@code send_status_source_service_updated_at_idx}.
+ *
+ * <p>See docs/concepts.md, "Idempotency and the dedupe key".
  */
 @Repository
 public class SendStatusRepository {
@@ -216,6 +218,7 @@ public class SendStatusRepository {
         }
     }
 
+    /** One API row from a status query, with the database timestamps as instants. */
     private StatusView map(ResultSet rs, int row) throws SQLException {
         return new StatusView(
                 rs.getString("event_id"),
@@ -227,6 +230,7 @@ public class SendStatusRepository {
                 rs.getObject("updated_at", OffsetDateTime.class).toInstant());
     }
 
+    /** Binds an instant as UTC so the window matches the timestamps the table stores. */
     private static OffsetDateTime at(Instant instant) {
         return OffsetDateTime.ofInstant(instant, ZoneOffset.UTC);
     }

@@ -16,6 +16,8 @@ import org.slf4j.MDC;
  *
  * <p>The four keys are {@code eventId}, {@code sourceService}, {@code correlationId}
  * and, when the event names a template, {@code templateId}.
+ *
+ * <p>See docs/concepts.md, "MDC logging context".
  */
 public final class EventMdc {
 
@@ -24,6 +26,7 @@ public final class EventMdc {
     public static final String CORRELATION_ID = "correlationId";
     public static final String TEMPLATE_ID = "templateId";
 
+    /** Not constructed. The helpers are static and hold no state. */
     private EventMdc() {
     }
 

@@ -81,6 +81,7 @@ class AlertPublisherTest {
         verify(blocking, timeout(200).times(0)).publish(any(PublishRequest.class));
     }
 
+    /** Publisher for the test topic, using this clock and executor. */
     private static AlertPublisher alerts(SnsClient sns, Clock clock, java.util.concurrent.Executor executor) {
         ObservabilitySettings settings = new ObservabilitySettings();
         settings.setAlertTopicArn("arn:aws:sns:us-east-1:000000000000:email-service-alerts");
@@ -88,6 +89,7 @@ class AlertPublisherTest {
         return new AlertPublisher(sns, settings, clock, executor);
     }
 
+    /** Clock fixed at one instant until a test adds to {@code millis}. */
     private static final class MutableClock extends Clock {
         private long millis = 1_700_000_000_000L;
 

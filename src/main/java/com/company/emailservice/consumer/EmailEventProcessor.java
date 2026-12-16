@@ -54,6 +54,7 @@ import org.springframework.stereotype.Component;
  * PENDING is tried again. A crash between SMTP acceptance and the status update can
  * send the email twice. A crash between a retry publish and the offset commit can
  * put a second copy on the retry topic. Both are the at-least-once gap.
+ * See docs/concepts.md, "At-least-once delivery".
  *
  * <p>Template mode is rendered after the claim and before attachments (design
  * step 3). A duplicate whose row is already SENT or FAILED returns before that
@@ -377,6 +378,7 @@ public class EmailEventProcessor {
         acknowledgment.acknowledge();
     }
 
+    /** Publishes a record with no storable id to the dead letter topic; the caller then commits. */
     private void deadLetter(
             String key, String payload, Headers headers, String sourceTopic, ClassifiedFailure classified) {
         publisher.publishDeadLetter(

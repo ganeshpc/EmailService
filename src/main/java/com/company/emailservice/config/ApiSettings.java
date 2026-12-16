@@ -9,8 +9,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  *
  * <p>Publishers poll. A tight loop would read the same rows forever and crowd
  * out everyone else, so each calling service has its own permit count. This is
- * separate from the SMTP send limiter. Slice 6's template endpoints are not
- * covered here; they can add their own limit.
+ * separate from the SMTP send limiter. Template routes are not on this limiter.
  */
 @ConfigurationProperties(prefix = "email-service.api")
 public class ApiSettings {

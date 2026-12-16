@@ -27,7 +27,7 @@ public record IncomingEmail(
         EmailContent content) {
 
     /**
-     * @return true when validation passed and this slice knows how to send the event
+     * @return true when validation passed and the event can be sent
      */
     public boolean sendable() {
         return failureReason == null && content != null;

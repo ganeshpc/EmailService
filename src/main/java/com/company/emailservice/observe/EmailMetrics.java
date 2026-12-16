@@ -51,6 +51,7 @@ public class EmailMetrics {
         this.registry = registry;
         this.services = new ServiceTag(settings.getMaxSourceServices());
         registry.config().meterFilter(new MeterFilter() {
+            /** Drops {@code smtp.call} meters so they cannot take the {@code email.smtp} tag set. */
             @Override
             public MeterFilterReply accept(Meter.Id id) {
                 // Also the long-task timer Micrometer names smtp.call.active.
@@ -151,9 +152,13 @@ public class EmailMetrics {
         private final long[] failed = new long[60];
         private long lastSecond = -1;
 
+        /** Counts one accepted send in the current second of the rolling minute. */
         synchronized void sent() { tick(); sent[index()]++; }
+
+        /** Counts one failed send in the current second of the rolling minute. */
         synchronized void failed() { tick(); failed[index()]++; }
 
+        /** Percent of outcomes in the last minute that failed, or zero when the window is empty. */
         synchronized double percent() {
             tick();
             long ok = 0;
@@ -166,6 +171,7 @@ public class EmailMetrics {
             return total == 0 ? 0.0 : (100.0 * bad) / total;
         }
 
+        /** Advances the window and clears seconds that have aged out of the minute. */
         private void tick() {
             long second = System.currentTimeMillis() / 1000;
             if (lastSecond < 0) {
@@ -189,6 +195,7 @@ public class EmailMetrics {
             lastSecond = second;
         }
 
+        /** Slot in the sixty-second ring for the second now being counted. */
         private int index() { return (int) (lastSecond % 60); }
     }
 }
