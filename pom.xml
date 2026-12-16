@@ -156,6 +156,12 @@
             <artifactId>sns</artifactId>
             <version>${aws.sdk.version}</version>
         </dependency>
+        <!-- MSK IAM auth. Unused unless email-service.kafka.auth=msk-iam or the msk-iam profile is on. -->
+        <dependency>
+            <groupId>software.amazon.msk</groupId>
+            <artifactId>aws-msk-iam-auth</artifactId>
+            <version>2.2.0</version>
+        </dependency>
 
         <dependency>
             <groupId>org.springframework.boot</groupId>

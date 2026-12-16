@@ -1,9 +1,5 @@
-target
 .git
+target
 .idea
 *.iml
-*.log
-docker
-samples
-scripts
-docs
+.grok

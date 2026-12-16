@@ -4,13 +4,12 @@ import com.company.emailservice.config.ConsumerGroupNames;
 import com.company.emailservice.config.EmailServiceProperties;
 import java.util.Map;
 import org.apache.kafka.clients.admin.AdminClient;
-import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.ListOffsetsResult;
 import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.common.TopicPartition;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.kafka.KafkaProperties;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -35,26 +34,26 @@ public class TopicLagProbe {
     private final EmailServiceProperties properties;
     private final ConsumerGroupNames groups;
     private final ObservabilitySettings settings;
-    private final String bootstrap;
+    private final KafkaProperties kafka;
 
     /**
      * @param metrics gauges this probe writes
      * @param properties topic names
      * @param groups consumer group ids
      * @param settings whether the probe is on, and how often
-     * @param bootstrap {@code spring.kafka.bootstrap-servers}
+     * @param kafka bootstrap servers and, when MSK IAM is on, the SASL properties
      */
     public TopicLagProbe(
             EmailMetrics metrics,
             EmailServiceProperties properties,
             ConsumerGroupNames groups,
             ObservabilitySettings settings,
-            @Value("${spring.kafka.bootstrap-servers}") String bootstrap) {
+            KafkaProperties kafka) {
         this.metrics = metrics;
         this.properties = properties;
         this.groups = groups;
         this.settings = settings;
-        this.bootstrap = bootstrap;
+        this.kafka = kafka;
     }
 
     /** Scheduled read. Tests call this directly. */
@@ -63,7 +62,9 @@ public class TopicLagProbe {
         if (!settings.isLagProbeEnabled()) {
             return;
         }
-        try (AdminClient admin = AdminClient.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap))) {
+        // Same security settings as the consumer. A plaintext map would fail the
+        // admin calls when the brokers require IAM.
+        try (AdminClient admin = AdminClient.create(kafka.buildAdminProperties(null))) {
             setLag(admin, groups.normal(), properties.topics.normal, metrics::normalLag);
             setLag(admin, groups.high(), properties.topics.high, metrics::highLag);
             setLag(admin, groups.retry(), properties.topics.retry30s, metrics::retry30s);

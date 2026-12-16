@@ -2,10 +2,12 @@ package com.company.emailservice.config;
 
 import io.micrometer.observation.ObservationRegistry;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.common.serialization.StringDeserializer;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.kafka.KafkaProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -32,6 +34,18 @@ import org.springframework.util.backoff.FixedBackOff;
  */
 @Configuration
 public class KafkaConsumerConfig {
+
+    private final long listenerShutdownMillis;
+
+    /**
+     * @param listenerShutdown {@code spring.kafka.listener.shutdown-timeout}.
+     *     How long stop waits for the record in flight to finish and commit.
+     *     Default 45 seconds, inside the 60 second ECS stop timeout.
+     */
+    public KafkaConsumerConfig(
+            @Value("${spring.kafka.listener.shutdown-timeout:45s}") Duration listenerShutdown) {
+        this.listenerShutdownMillis = listenerShutdown.toMillis();
+    }
 
     /**
      * Builds the factory the normal-topic listener uses. Thread count comes from
@@ -61,6 +75,7 @@ public class KafkaConsumerConfig {
         factory.setAutoStartup(kafkaProperties.getListener().isAutoStartup());
         manualCommits(factory);
         observe(factory, kafkaProperties, observations);
+        factory.getContainerProperties().setShutdownTimeout(listenerShutdownMillis);
         return factory;
     }
 
@@ -93,6 +108,7 @@ public class KafkaConsumerConfig {
         factory.setAutoStartup(kafkaProperties.getListener().isAutoStartup());
         manualCommits(factory);
         observe(factory, kafkaProperties, observations);
+        factory.getContainerProperties().setShutdownTimeout(listenerShutdownMillis);
         return factory;
     }
 
@@ -121,6 +137,7 @@ public class KafkaConsumerConfig {
         factory.setAutoStartup(kafkaProperties.getListener().isAutoStartup());
         manualCommits(factory);
         observe(factory, kafkaProperties, observations);
+        factory.getContainerProperties().setShutdownTimeout(listenerShutdownMillis);
         return factory;
     }
 

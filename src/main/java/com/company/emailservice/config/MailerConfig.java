@@ -1,6 +1,8 @@
 package com.company.emailservice.config;
 
 import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.simplejavamail.api.mailer.Mailer;
@@ -59,9 +61,11 @@ public class MailerConfig {
     public Mailer mailer(EmailServiceProperties properties, CapacityPlan plan) {
         EmailServiceProperties.Smtp smtp = properties.smtp;
         log.info(
-                "smtp target {}:{} connectTimeout={} pool={}",
+                "smtp target {}:{} transport={} auth={} connectTimeout={} pool={}",
                 smtp.host,
                 smtp.port,
+                smtp.transport,
+                !blank(smtp.username),
                 smtp.connectTimeout,
                 plan.connections());
         int connectMs = millis(smtp.connectTimeout, "email-service.smtp.connect-timeout");
@@ -85,20 +89,56 @@ public class MailerConfig {
         // Core size 0: do not keep connections open when nothing is sending. The
         // maximum is still the pool cap, so a burst reuses connections up to that cap
         // and then waits (pool-claim-timeout) instead of opening unbounded sockets.
-        return builder
+        // The password is passed to the library and is not written on the log line above.
+        builder = builder
                 .withTransportStrategy(chosen)
                 .withConnectionPoolCoreSize(0)
                 .withConnectionPoolMaxSize(plan.connections())
                 .withConnectionPoolClaimTimeoutMillis(claimMs)
-                .withConnectionPoolExpireAfterMillis(idleMs)
-                .withProperty("mail.smtp.connectiontimeout", Integer.toString(connectMs))
-                .withProperty("mail.smtp.timeout", Integer.toString(readMs))
-                .withProperty("mail.smtp.writetimeout", Integer.toString(readMs))
-                .withProperty("mail.smtp.starttls.enable", startTls(smtp.transport))
-                .withProperty("mail.smtp.starttls.required", "false")
-                .withProperty("mail.smtp.ssl.enable", Boolean.toString("SMTPS".equalsIgnoreCase(smtp.transport)))
-                .withProperty("mail.smtp.auth", Boolean.toString(!blank(smtp.username)))
-                .buildMailer();
+                .withConnectionPoolExpireAfterMillis(idleMs);
+        for (Map.Entry<String, String> property : sessionProperties(smtp, connectMs, readMs).entrySet()) {
+            builder = builder.withProperty(property.getKey(), property.getValue());
+        }
+        return builder.buildMailer();
+    }
+
+    /**
+     * Jakarta Mail session properties for one transport.
+     *
+     * <p>{@code SMTP_TLS} is STARTTLS on the normal port. {@code SMTPS} is TLS from
+     * the first byte, usually port 465. Both check the server certificate name.
+     * Jakarta Mail leaves that check off unless the property is set, which would
+     * accept a certificate minted for a different host. There is no
+     * {@code ssl.trust=*} entry: that would trust every certificate.
+     *
+     * @param smtp host settings; the password is not copied into this map
+     * @param connectMs TCP connect timeout
+     * @param readMs read and write timeout
+     * @return properties to put on the mail session
+     */
+    static Map<String, String> sessionProperties(EmailServiceProperties.Smtp smtp, int connectMs, int readMs) {
+        String transport = smtp.transport == null ? "" : smtp.transport.trim();
+        boolean startTls = "SMTP_TLS".equalsIgnoreCase(transport);
+        boolean smtps = "SMTPS".equalsIgnoreCase(transport);
+        boolean auth = !blank(smtp.username);
+        Map<String, String> properties = new LinkedHashMap<>();
+        properties.put("mail.smtp.connectiontimeout", Integer.toString(connectMs));
+        properties.put("mail.smtp.timeout", Integer.toString(readMs));
+        properties.put("mail.smtp.writetimeout", Integer.toString(readMs));
+        properties.put("mail.smtp.starttls.enable", Boolean.toString(startTls));
+        properties.put("mail.smtp.starttls.required", Boolean.toString(startTls));
+        properties.put("mail.smtp.ssl.enable", Boolean.toString(smtps));
+        properties.put("mail.smtp.auth", Boolean.toString(auth));
+        if (startTls || smtps) {
+            properties.put("mail.smtp.ssl.checkserveridentity", "true");
+            properties.put("mail.smtps.ssl.checkserveridentity", "true");
+            properties.put("mail.smtps.ssl.enable", Boolean.toString(smtps));
+            properties.put("mail.smtps.auth", Boolean.toString(auth));
+            properties.put("mail.smtps.connectiontimeout", Integer.toString(connectMs));
+            properties.put("mail.smtps.timeout", Integer.toString(readMs));
+            properties.put("mail.smtps.writetimeout", Integer.toString(readMs));
+        }
+        return properties;
     }
 
     /**
@@ -118,17 +158,6 @@ public class MailerConfig {
             default -> throw new IllegalStateException(
                     "email-service.smtp.transport must be SMTP, SMTP_TLS or SMTPS");
         };
-    }
-
-    /**
-     * STARTTLS is only asked for when the transport says so. Mailpit and GreenMail
-     * reject a client that demands it.
-     *
-     * @param transport the configured transport name
-     * @return {@code "true"} or {@code "false"} for the Jakarta Mail property
-     */
-    private static String startTls(String transport) {
-        return Boolean.toString(transport != null && "SMTP_TLS".equalsIgnoreCase(transport.trim()));
     }
 
     /**

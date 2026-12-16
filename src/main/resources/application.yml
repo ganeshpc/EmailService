@@ -3,6 +3,10 @@
 spring:
   application:
     name: email-service
+  lifecycle:
+    # How long context close waits for listeners and the web server.
+    # Under the 60s ECS stop timeout, and longer than the listener timeout below.
+    timeout-per-shutdown-phase: 50s
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
     consumer:
@@ -28,6 +32,9 @@ spring:
       ack-mode: manual_immediate
       # Puts the consumer in a span and reads traceparent from the record headers.
       observation-enabled: true
+      # On shutdown, wait this long for the current email to finish and commit.
+      # Our listener factories copy this; Boot does not apply it to factories we build.
+      shutdown-timeout: 45s
     template:
       # Writes traceparent on retry, dead-letter and republish records.
       observation-enabled: true
@@ -42,6 +49,9 @@ spring:
       enabled: true
 
 server:
+  # SIGTERM stops accepting HTTP, then waits for the request in flight.
+  # The ECS stop timeout is 60s. The lifecycle phase below is shorter than that.
+  shutdown: graceful
   error:
     include-message: never
     include-stacktrace: never
@@ -90,6 +100,11 @@ email-service:
   # One prefix. Listeners append -normal, -high and -retry.
   # The task role allows this prefix with a wildcard.
   consumer-group-prefix: email-service
+  kafka:
+    # Empty uses plaintext, which is local Kafka and the tests.
+    # msk-iam turns on SASL_SSL with the AWS MSK IAM login module.
+    # The msk-iam Spring profile does the same thing.
+    auth: ""
   topics:
     normal: email.events.normal
     high: email.events.high
