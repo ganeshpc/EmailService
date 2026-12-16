@@ -1,0 +1,11 @@
+{
+  "eventId": "sample-full-content-1",
+  "sourceService": "order-service",
+  "schemaVersion": 1,
+  "correlationId": "order-1042",
+  "priority": "normal",
+  "to": ["ganesh@example.com"],
+  "subject": "Your order has shipped",
+  "bodyHtml": "<p>Hi Ganesh, your order is on its way.</p>",
+  "bodyText": "Hi Ganesh, your order is on its way."
+}

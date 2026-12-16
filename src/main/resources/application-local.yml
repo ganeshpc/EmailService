@@ -1,0 +1,47 @@
+# Profile used on a developer machine against docker-compose.yml.
+# Start the stack first, then: ./mvnw spring-boot:run -Dspring-boot.run.profiles=local
+# Logs stay human-readable. Set LOGGING_STRUCTURED_FORMAT_CONSOLE=logstash for the production JSON.
+logging:
+  structured:
+    format:
+      console:
+  pattern:
+    console: "%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %-5level [%thread] %logger{36} %mdc %msg %kvp%n"
+management:
+  tracing:
+    sampling:
+      probability: 1.0
+spring:
+  kafka:
+    bootstrap-servers: localhost:9092
+  datasource:
+    url: jdbc:postgresql://localhost:5432/emailservice
+    username: emailservice
+    password: emailservice
+
+email-service:
+  attachments:
+    # LocalStack only. These dummy keys are refused unless an endpoint is set,
+    # and production config sets neither.
+    endpoint: http://localhost:4566
+    path-style: true
+    access-key: test
+    secret-key: test
+  smtp:
+    host: localhost
+    port: 1025
+    transport: SMTP
+    from-address: notification@companyname.com
+  security:
+    # Dev only. scripts/mint-token signs with this same string. Never deploy it.
+    # 32 bytes or more, so HS256 accepts it. Production uses an issuer, not this key.
+    dev-hmac-secret: "local-dev-hmac-key-do-not-use-in-prod!!"
+    # aud claim scripts/mint-token puts on a dev token. Same check production uses.
+    audience: email-service
+  observability:
+    alert-topic-arn: arn:aws:sns:us-east-1:000000000000:email-service-alerts
+    alert-endpoint: http://localhost:4566
+    alert-access-key: test
+    alert-secret-key: test
+    # Short window so a local dead letter shows up in LocalStack without waiting a minute.
+    alert-window: 15s

@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Registers one template version through the local API.
+#
+# The server assigns the version number. The first call for an id claims that
+# id for the service. A different service gets 409. The token is a dev JWT from
+# scripts/mint-token, signed with the local HMAC key.
+#
+# Usage, from the repo root or anywhere:
+#   scripts/register-template order-service order-shipped samples/order-shipped.template.json
+#
+# Requires the app on http://localhost:8080. Prints the response body and the
+# HTTP status. Does not print the token.
+
+set -euo pipefail
+
+if [[ $# -ne 3 ]]; then
+  echo "usage: scripts/register-template <service> <templateId> <body.json>" >&2
+  exit 1
+fi
+
+SERVICE=$1
+TEMPLATE_ID=$2
+FILE=$3
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+
+if [[ ! -f "$FILE" ]]; then
+  echo "no such file: $FILE" >&2
+  exit 1
+fi
+
+TOKEN=$("$ROOT/scripts/mint-token" "$SERVICE")
+
+curl -sS -w '\nHTTP %{http_code}\n' \
+  -X POST "http://localhost:8080/templates/${TEMPLATE_ID}/versions" \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H 'Content-Type: application/json' \
+  --data-binary @"$FILE"

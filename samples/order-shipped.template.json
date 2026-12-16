@@ -1,0 +1,6 @@
+{
+  "subject": "Your order number {{orderNumber}} has shipped",
+  "bodyHtml": "<p>Hi {{name}}, your order is on its way. Track it here: <a href=\"{{trackingLink}}\">{{trackingLink}}</a></p>",
+  "bodyText": "Hi {{name}}, your order {{orderNumber}} is on its way: {{trackingLink}}",
+  "requiredVariables": ["orderNumber", "name", "trackingLink"]
+}

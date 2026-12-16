@@ -1,0 +1,24 @@
+{
+  "eventId": "sample-attachment-1",
+  "sourceService": "order-service",
+  "schemaVersion": 1,
+  "correlationId": "order-1042",
+  "priority": "normal",
+  "to": ["ganesh@example.com"],
+  "subject": "Your receipt",
+  "bodyHtml": "<p>The receipt and the picture are attached.</p>",
+  "attachments": [
+    {
+      "bucket": "email-attachments",
+      "key": "order-service/receipt.txt",
+      "fileName": "receipt.txt",
+      "contentType": "text/plain"
+    },
+    {
+      "bucket": "email-attachments",
+      "key": "order-service/dot.png",
+      "fileName": "dot.png",
+      "contentType": "image/png"
+    }
+  ]
+}

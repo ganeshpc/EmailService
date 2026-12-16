@@ -273,6 +273,8 @@ Build in thin slices, each working end to end before the next.
 
 This is the exact shape of the Kafka message value. The coding agent validates incoming events against it, and publishers build against it. A failed validation is a permanent failure.
 
+The service loads this schema from [`src/main/resources/schemas/email-event.schema.json`](../src/main/resources/schemas/email-event.schema.json). That file is the copy used at startup. Keep it identical to the schema below.
+
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",

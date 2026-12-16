@@ -1,0 +1,29 @@
+#!/bin/sh
+# Uploads one local file to the attachments bucket as <service>/<name>.
+# The service only reads a key that starts with the event's sourceService.
+#
+# Usage, from the repo root, with the compose stack up:
+#   scripts/upload-attachment order-service samples/receipt.txt receipt.txt
+#
+# Requires docker compose (LocalStack). Does not print the file bytes.
+set -eu
+
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+  echo "usage: scripts/upload-attachment <service> <file> [object-name]" >&2
+  exit 2
+fi
+
+service=$1
+file=$2
+name=${3:-$(basename "$file")}
+root=$(CDPATH= cd "$(dirname "$0")/.." && pwd)
+
+if [ ! -f "$file" ]; then
+  echo "no such file: $file" >&2
+  exit 1
+fi
+
+cd "$root"
+# The redirection is the file body. docker compose exec -T reads stdin.
+docker compose exec -T localstack awslocal s3 cp - "s3://email-attachments/${service}/${name}" < "$file"
+echo "uploaded s3://email-attachments/${service}/${name}"

@@ -1,0 +1,7 @@
+{
+  "eventId": "sample-invalid-missing-to",
+  "sourceService": "order-service",
+  "schemaVersion": 1,
+  "subject": "Missing recipient",
+  "bodyHtml": "<p>Hi</p>"
+}

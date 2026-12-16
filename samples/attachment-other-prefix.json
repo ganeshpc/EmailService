@@ -1,0 +1,17 @@
+{
+  "eventId": "sample-attachment-wrong-prefix",
+  "sourceService": "order-service",
+  "schemaVersion": 1,
+  "priority": "normal",
+  "to": ["ganesh@example.com"],
+  "subject": "This must not send",
+  "bodyHtml": "<p>The key is another service's prefix.</p>",
+  "attachments": [
+    {
+      "bucket": "email-attachments",
+      "key": "billing-service/invoice.txt",
+      "fileName": "invoice.txt",
+      "contentType": "text/plain"
+    }
+  ]
+}
