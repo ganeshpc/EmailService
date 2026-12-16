@@ -2,7 +2,7 @@
 
 Other services publish an email event to Kafka. This service validates it, sends it through the company mail server, and records whether the send worked. Publishers own consent and unsubscribes. This service does not look up users.
 
-This repository is slices 1 to 5 of the design in `docs/design.md`: full-content mail on the normal topic, with dedupe, retries, a dead letter topic, a per-instance rate limit, a circuit breaker that pauses the main listener, a status API, and S3 attachments. Template rendering, tracing and the high-priority consumer are not built yet. The project layout and the local stack already have a place for them.
+This repository is slices 1 to 6 of the design in `docs/design.md`: full-content and template mail on the normal topic, with dedupe, retries, a dead letter topic, a per-instance rate limit, a circuit breaker that pauses the main listener, a status API, S3 attachments, and a template registry. Tracing and the high-priority consumer are not built yet. The project layout and the local stack already have a place for them.
 
 ## Architecture
 
@@ -23,11 +23,12 @@ For one event the consumer:
 1. Validates the JSON against `src/main/resources/schemas/email-event.schema.json`, then the rules the schema cannot express (including the declared attachment total), and sanitizes HTML.
 2. Refuses the call when the rate limiter or an open circuit breaker says not to send. No row is written.
 3. Inserts a `PENDING` row whose primary key is the event id. A row that is already `SENT` or `FAILED` stops here.
-4. Streams each attachment from S3. See [Attachments](#attachments). A duplicate stops before this step, so it downloads nothing.
-5. Sends a full-content message with Simple Java Mail, attachments included.
-6. Deletes the temp files, marks the row `SENT` only after the mail server accepts the message, and commits the Kafka offset only after that update.
+4. In template mode, loads that version (memory cache, then the database) and renders it. See [Templates](#templates). Full content skips this step. A duplicate stops before it.
+5. Streams each attachment from S3. See [Attachments](#attachments). A duplicate stops before this step, so it downloads nothing.
+6. Sends the message with Simple Java Mail, attachments included.
+7. Deletes the temp files, marks the row `SENT` only after the mail server accepts the message, and commits the Kafka offset only after that update.
 
-An event that fails validation, or that uses template mode, is marked `FAILED` with a reason and published to the dead letter topic. No mail is sent. Attachment failures are in [Attachments](#attachments).
+An event that fails validation, or whose template is unknown, owned by another service, or missing a required variable, is marked `FAILED` with a reason and published to the dead letter topic. No mail is sent. Attachment failures are in [Attachments](#attachments).
 
 ### Dedupe, in plain words
 
@@ -43,6 +44,99 @@ The design's processing section says "skip if already seen." That would also ski
 Kafka offsets are committed by hand, and only after the status row is durable and any retry or dead-letter publish has been acknowledged by the broker. A database outage or a failed publish does not commit and does not dead-letter the event: the error handler waits and Kafka delivers it again. See [Failures and retries](#failures-and-retries).
 
 Logs never include the body or the recipient list. An address that has to appear in a log line is masked (`g***@example.com`).
+
+## Templates
+
+A template is registered by the service that owns it, then named by id and version on later events. The event carries the values to fill in, not the HTML. Both id and version are required, so nothing silently uses whatever version was registered last.
+
+### Versioning and immutability
+
+A version is a row the service only inserts. There is no update and no delete. Changing the wording means registering a new version. An event already in Kafka names the version it was published with, so it still renders as it was intended when it was queued. The queue does not pick up an edit made after the event was published.
+
+The server assigns the version number. The first registration of an id is version 1. The next is one higher than the highest row stored. The caller does not send a number. Registrations of the same id take a lock on the owner row, so two of them cannot pick the same number, and a number is never reused because rows are never removed.
+
+The first registration claims the id for that service. A different service that posts the same id gets **409 Conflict** (`template id is already claimed by another service`). The response does not name the owner. GET and preview by a non-owner are **404**, the same body as a missing version, so another team's subject and HTML are not returned.
+
+### API
+
+All three routes use the same bearer token as the status API. The token's `service_name` claim is the caller. Mint one with `scripts/mint-token <service>`.
+
+Register the next version. 201, with `Location: /templates/{id}/versions/{version}`.
+
+```bash
+scripts/register-template order-service order-shipped samples/order-shipped.template.json
+```
+
+That is this call:
+
+```bash
+curl -sS -D - -X POST http://localhost:8080/templates/order-shipped/versions \
+  -H "Authorization: Bearer $(scripts/mint-token order-service)" \
+  -H 'Content-Type: application/json' \
+  --data-binary @samples/order-shipped.template.json
+```
+
+Read it back (owner only):
+
+```bash
+curl -sS http://localhost:8080/templates/order-shipped/versions/1 \
+  -H "Authorization: Bearer $(scripts/mint-token order-service)"
+```
+
+Preview renders with sample data and returns the subject, HTML and text as they would be sent. It does not send mail. A missing required variable is 400 and the detail lists the names.
+
+```bash
+curl -sS -X POST http://localhost:8080/templates/order-shipped/versions/1/preview \
+  -H "Authorization: Bearer $(scripts/mint-token order-service)" \
+  -H 'Content-Type: application/json' \
+  -d '{"data":{"orderNumber":"1042","name":"Ganesh","trackingLink":"https://example.com/track/1042"}}'
+```
+
+A bad id, HTML over 500 KB (512000 bytes), a subject over 500 characters, a plain-text body over 500 KB, a template that does not compile, or a partial (`{{> name}}`) is 400. Nothing is stored.
+
+### Escaping and sanitizing
+
+These are different steps.
+
+Escaping turns `<` into `&lt;` so a value is text, not markup. `{{name}}` does that. A name of `<b>Ganesh</b>` shows up as the characters `<b>Ganesh</b>`, not as bold. The subject and the plain-text part are not HTML, so they are not escaped. A line break in the rendered subject is rejected: it would start a second mail header.
+
+Sanitizing deletes tags that are not on an allow-list (scripts, event handlers) and keeps normal formatting. Triple braces (`{{{note}}}`) skip escaping on purpose, for a value the publisher trusts. The rendered HTML still goes through the same OWASP sanitizer as a full-content body, so a `<script>` in that value is removed anyway.
+
+`{{> name}}` is rejected at registration. The loader behind a partial does not read the classpath or the disk. The only helpers are `if`, `unless`, `each` and `with`. Values are read as map keys from the JSON object. A template cannot call Java methods or load a file.
+
+The rendered HTML and text are checked against the 500 KB cap.
+
+The render cache keeps 500 versions (`email-service.templates.cache-size`). A version never changes, so an entry does not expire for freshness. A miss is not cached, so a template registered a moment later is visible on the next attempt. When the cache is full, the least recently used version is dropped and the next render reads it from the database.
+
+### Try it locally
+
+Start the stack and the app, then register, preview, and publish.
+
+```bash
+docker compose up -d --wait --wait-timeout 180
+./mvnw spring-boot:run -Dspring-boot.run.profiles=local
+```
+
+In another terminal:
+
+```bash
+scripts/register-template order-service order-shipped samples/order-shipped.template.json
+curl -sS -X POST http://localhost:8080/templates/order-shipped/versions/1/preview \
+  -H "Authorization: Bearer $(scripts/mint-token order-service)" \
+  -H 'Content-Type: application/json' \
+  -d '{"data":{"orderNumber":"1042","name":"Ganesh","trackingLink":"https://example.com/track/1042"}}'
+scripts/register-template billing-service order-shipped samples/order-shipped.template.json
+scripts/publish samples/template-order-shipped.json
+curl -s localhost:8025/api/v1/messages
+scripts/publish samples/template-missing-name.json
+docker compose exec -T postgres \
+  psql -U emailservice -d emailservice \
+  -c "SELECT event_id, status, failure_reason FROM send_status ORDER BY created_at;"
+```
+
+The first register is 201 version 1. The preview subject is `Your order number 1042 has shipped`. The billing register is 409. Mailpit shows that subject for `template-order-shipped`, and the row is `SENT`. The event that omits `name` is `FAILED` and the reason lists `name`.
+
+An event that names another service's template, an unknown id, or an unknown version is permanent in the same way.
 
 ## Attachments
 
@@ -245,7 +339,12 @@ The claim that names the calling service is `email-service.security.service-name
 | --- | --- | --- | --- |
 | `GET /emails/{eventId}/status` | The event's source service | 200, one status row | 401 bad token, 404 unknown or not yours, 429 |
 | `GET /emails/failures?from=&to=&status=&page=&size=` | The caller, for its own rows only | 200, one page | 400 bad query, 401, 429 |
+| `POST /templates/{templateId}/versions` | Owning service. The first call claims the id | 201 and `Location` | 400 invalid template, 401, 409 id taken by another service |
+| `GET /templates/{templateId}/versions/{version}` | Owning service | 200, the stored version | 400 bad id or version, 401, 404 missing or not yours |
+| `POST /templates/{templateId}/versions/{version}/preview` | Owning service | 200, rendered subject, HTML and text | 400 missing variables or a bad render, 401, 404 missing or not yours |
 | `GET /actuator/health` | Anyone, no token | 200 `{"status":"UP"}` | |
+
+Template GET and preview use one 404 for a missing version and for another service's template (`No template for that id and version.`). Registration is the exception: 409 tells the caller the id is already claimed, without naming the owner. Template routes are not on the poll limiter. Details and curl examples are in [Templates](#templates).
 
 A non-owner and an unknown event id both get 404 with the same problem body (`No status for that event.`). The response does not say whether some other service has that id.
 
@@ -350,30 +449,32 @@ Tests start their own Kafka and Postgres with Testcontainers. Delivery tests use
 ```
 src/main/java/com/company/emailservice/
   config/          typed settings, Kafka commits, SMTP pool, capacity split, JWT
-  api/             status polling API and per-service poll limit
+  api/             status polling and the template registry
   event/           schema validation, code rules, HTML sanitizing, attachment references
+  template/        immutable versions, Handlebars rendering, render cache
   attachment/      S3 download, size caps, temp files, MIME file names
   failure/         classification, retry topics, dead letter topic
   status/          send_status row, dedupe insert, 30 day expiry
   send/            SMTP, rate limiter, bulkhead, circuit breaker
   consumer/        normal-topic listener and the per-event flow
 src/main/resources/schemas/email-event.schema.json
-src/main/resources/db/migration/   Flyway. Templates table comes with the template slice.
+src/main/resources/db/migration/   Flyway: send_status, then template_owner and template_version
 src/test/java/                     Testcontainers and GreenMail
 docker-compose.yml                 Kafka, Postgres, Mailpit, LocalStack, Jaeger, Prometheus, Grafana
 scripts/publish                    send one event file
 scripts/read-topic                 print a topic, including headers
 scripts/mint-token                 print a one-hour dev JWT for the local API
+scripts/register-template          register one template version as a service
 scripts/create-topics.sh           the six topics, used by compose
 scripts/create-bucket.sh           LocalStack ready-hook for the attachments bucket
 scripts/upload-attachment          upload a local file to <service>/<name>
-samples/                           full-content, invalid, and attachment events
+samples/                           full-content, template, invalid, and attachment events
 ```
 
 Packages are by feature, not by layer. The base package is `com.company.emailservice`.
 
 ## Configuration
 
-Topic names, limits, timeouts, SMTP settings and retry delays are `email-service.*` in `application.yml`. Defaults match the design table. The `local` profile points at the compose ports on localhost. The producer uses `acks=all` and idempotence, and gives up a metadata wait after 10 seconds so a down broker redelivers the event instead of pinning the listener.
+Topic names, limits, timeouts, SMTP settings, retry delays and the template cache are `email-service.*` in `application.yml`. Defaults match the design table. The render cache holds 500 versions (`email-service.templates.cache-size`). A subject template is at most 500 characters (`max-subject-chars`). The plain-text body cap is 512000 bytes (`max-text-bytes`), the same 500 KB as HTML. The `local` profile points at the compose ports on localhost. The producer uses `acks=all` and idempotence, and gives up a metadata wait after 10 seconds so a down broker redelivers the event instead of pinning the listener.
 
 The HTML body limit is 500 KB measured as 512000 bytes (`500 * 1024`). Connect timeout defaults to 5 seconds and read timeout to 10 seconds; the design requires the timeouts and does not pick the numbers. Each instance's SMTP pool is the capacity split: 5 connections when four instances share the server's 20. The pool size is set by `email-service.capacity` (see "Protection").

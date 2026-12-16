@@ -16,9 +16,12 @@ import org.springframework.stereotype.Component;
  * attributes are not on it either, so {@code onclick} is removed and the element
  * stays.
  *
- * <p>Template mode is different and is not built yet: template values are HTML-escaped
- * by the template engine, and this sanitizer is only for the finished HTML a publisher
- * already rendered.
+ * <p>Escaping and sanitizing are different. Escaping turns {@code <} into {@code &lt;}
+ * so a value shows up as text. That is what {@code {{name}}} does in a template.
+ * Sanitizing keeps ordinary formatting and deletes tags that are not on the
+ * allow-list. Triple braces skip the escape. This sanitizer still runs on the
+ * finished HTML, so a {@code <script>} in that value is removed. Full-content
+ * HTML, which the publisher already wrote, takes only this path.
  */
 @Component
 public class HtmlBodySanitizer {

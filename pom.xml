@@ -23,6 +23,7 @@
         <simplejavamail.version>9.3.12</simplejavamail.version>
         <json-schema-validator.version>2.0.8</json-schema-validator.version>
         <owasp-html-sanitizer.version>20261110.1</owasp-html-sanitizer.version>
+        <handlebars.version>4.4.0</handlebars.version>
         <greenmail.version>2.1.18</greenmail.version>
         <resilience4j.version>2.2.0</resilience4j.version>
         <!-- Pinned. Boot does not manage the AWS SDK. Production uses the default credential chain. -->
@@ -83,6 +84,12 @@
             <groupId>com.googlecode.owasp-java-html-sanitizer</groupId>
             <artifactId>owasp-java-html-sanitizer</artifactId>
             <version>${owasp-html-sanitizer.version}</version>
+        </dependency>
+        <!-- Templates other teams upload. TemplateEngine turns off partials and extra helpers. -->
+        <dependency>
+            <groupId>com.github.jknack</groupId>
+            <artifactId>handlebars</artifactId>
+            <version>${handlebars.version}</version>
         </dependency>
 
         <!-- Rate limiter, bulkhead and circuit breaker. Used directly, not via Spring Cloud,

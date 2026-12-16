@@ -7,6 +7,8 @@ import com.company.emailservice.event.EmailContent;
 import com.company.emailservice.event.EmailEventParser;
 import com.company.emailservice.event.HtmlBodySanitizer;
 import com.company.emailservice.event.IncomingEmail;
+import com.company.emailservice.template.RenderedEmail;
+import com.company.emailservice.template.TemplateRenderer;
 import com.company.emailservice.failure.ClassifiedFailure;
 import com.company.emailservice.failure.FailureClassifier;
 import com.company.emailservice.failure.FailureHeaders;
@@ -48,10 +50,16 @@ import org.springframework.stereotype.Component;
  * send the email twice. A crash between a retry publish and the offset commit can
  * put a second copy on the retry topic. Both are the at-least-once gap.
  *
+ * <p>Template mode is rendered after the claim and before attachments (design
+ * step 3). A duplicate whose row is already SENT or FAILED returns before that
+ * render. The version on the event is the version that is rendered, so a template
+ * edited later does not change mail already in the queue. A missing variable or
+ * an unknown version is permanent and does not download attachments.
+ *
  * <p>Attachments are fetched after the claim and before SMTP (design step 4). A
- * duplicate whose row is already SENT or FAILED returns before that download, so
- * it does not touch S3. The temp files are deleted when the send returns, including
- * when the send throws. The download is outside the circuit breaker.
+ * duplicate returns before that download, so it does not touch S3. The temp files
+ * are deleted when the send returns, including when the send throws. The download
+ * is outside the circuit breaker.
  */
 @Component
 public class EmailEventProcessor {
@@ -61,6 +69,7 @@ public class EmailEventProcessor {
     private final EmailEventParser parser;
     private final SendStatusRepository statuses;
     private final HtmlBodySanitizer sanitizer;
+    private final TemplateRenderer templates;
     private final AttachmentStore attachments;
     private final OutboundMail sender;
     private final FailureClassifier classifier;
@@ -72,7 +81,8 @@ public class EmailEventProcessor {
     /**
      * @param parser schema and code-rule validation
      * @param statuses dedupe row and status updates
-     * @param sanitizer HTML allow-list applied before send
+     * @param sanitizer HTML allow-list applied to a full-content body
+     * @param templates renders a template version after the claim; not used for full content
      * @param attachments S3 claim-check download; no-op when the event has none
      * @param sender rate limit, breaker and pooled SMTP send
      * @param classifier temporary, permanent, or unknown
@@ -85,6 +95,7 @@ public class EmailEventProcessor {
             EmailEventParser parser,
             SendStatusRepository statuses,
             HtmlBodySanitizer sanitizer,
+            TemplateRenderer templates,
             AttachmentStore attachments,
             OutboundMail sender,
             FailureClassifier classifier,
@@ -95,6 +106,7 @@ public class EmailEventProcessor {
         this.parser = parser;
         this.statuses = statuses;
         this.sanitizer = sanitizer;
+        this.templates = templates;
         this.attachments = attachments;
         this.sender = sender;
         this.classifier = classifier;
@@ -175,15 +187,29 @@ public class EmailEventProcessor {
         }
 
         EmailContent content = incoming.content();
-        String safeHtml = sanitizer.sanitize(content.bodyHtml());
-        int recipients = content.to().size() + content.cc().size() + content.bcc().size();
-        log.info("eventId={} sending recipients={} attachments={}",
-                content.eventId(), recipients, content.attachments().size());
         // Files are deleted in finally, before markSent. A database error after a
         // successful send still removes them; the redelivery downloads again.
         // A fetch failure deletes its own partial files before it throws.
+        // Render is inside the try, before the download: a template failure is
+        // permanent and must not touch S3, and a database error while loading the
+        // template leaves the offset uncommitted.
         List<StoredAttachment> files = List.of();
         try {
+            String safeHtml;
+            if (content.templateId() != null) {
+                int version = content.templateVersion() == null ? 0 : content.templateVersion();
+                RenderedEmail rendered = templates.render(
+                        content.sourceService(), content.templateId(), version, content.data());
+                content = content.withRendered(rendered.subject(), rendered.bodyHtml(), rendered.bodyText());
+                safeHtml = rendered.bodyHtml();
+                log.info("eventId={} rendered templateId={} version={}",
+                        content.eventId(), content.templateId(), version);
+            } else {
+                safeHtml = sanitizer.sanitize(content.bodyHtml());
+            }
+            int recipients = content.to().size() + content.cc().size() + content.bcc().size();
+            log.info("eventId={} sending recipients={} attachments={}",
+                    content.eventId(), recipients, content.attachments().size());
             files = attachments.fetch(content.attachments(), content.sourceService());
             sender.send(content, safeHtml, files);
         } catch (CallNotPermittedException | SendPermitUnavailableException | BulkheadFullException ex) {

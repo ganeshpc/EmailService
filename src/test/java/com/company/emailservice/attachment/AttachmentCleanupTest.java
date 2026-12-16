@@ -10,6 +10,7 @@ import com.company.emailservice.config.AttachmentSettings;
 import com.company.emailservice.config.EmailServiceProperties;
 import com.company.emailservice.config.RetrySettings;
 import com.company.emailservice.consumer.EmailEventProcessor;
+import com.company.emailservice.template.TemplateRenderer;
 import com.company.emailservice.event.EmailEventParser;
 import com.company.emailservice.event.HtmlBodySanitizer;
 import com.company.emailservice.failure.FailureClassifier;
@@ -83,6 +84,7 @@ class AttachmentCleanupTest {
                 new EmailEventParser(new ObjectMapper(), properties),
                 statuses,
                 new HtmlBodySanitizer(),
+                mock(TemplateRenderer.class),
                 store,
                 sender,
                 new FailureClassifier(),

@@ -8,9 +8,10 @@ package com.company.emailservice.event;
  * when neither is usable. That message is published to the dead letter topic with
  * no status row, and the offset is then committed so the partition is not stuck.
  *
- * <p>{@code failureReason} is set for a message we will not send: bad schema, a code
- * rule, template mode, or attachments. {@code content} is set only when the message
- * is a full-content event we can send. The two are not both set.
+ * <p>{@code failureReason} is set for a message we will not send: bad schema or a
+ * code rule. {@code content} is set for a full-content event and for a template-mode
+ * event. Template mode still has a null subject; the processor renders it after
+ * the dedupe claim. The two results are not both set.
  *
  * @param storageId primary key for the status row, or null when we cannot store one
  * @param sourceService publisher name, or {@code unknown} when the payload has none

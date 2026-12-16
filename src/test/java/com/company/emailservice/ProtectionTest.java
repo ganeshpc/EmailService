@@ -231,7 +231,7 @@ class ProtectionTest {
                 EmailContent content = new EmailContent(
                         id, "order-service", null, null,
                         List.of("ganesh@example.com"), List.of(), List.of(),
-                        "Subject " + id, "<p>Hello</p>", null, "normal", List.of());
+                        "Subject " + id, "<p>Hello</p>", null, "normal", List.of(), null, null, null);
                 protectedSend.ensureCapacity("normal");
                 protectedSend.send(content, "<p>Hello</p>", List.of());
                 return null;

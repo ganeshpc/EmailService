@@ -1,11 +1,12 @@
 package com.company.emailservice.failure;
 
 /**
- * The template slice throws this for an unknown template or missing variables.
+ * An event's template cannot be rendered, and retrying will not fix it.
  *
- * <p>Nothing raises it yet. Both cases are permanent: retrying will not make a
- * missing template or a missing variable appear. The message should name the
- * template id and the missing variable names, not the rendered body.
+ * <p>Unknown template, unknown version, a template owned by another service,
+ * a missing required variable, a subject with a line break, or a rendered body
+ * over the size cap. The message names the template id and the missing variable
+ * names. It does not include the rendered body.
  */
 public class TemplateException extends RuntimeException {
 

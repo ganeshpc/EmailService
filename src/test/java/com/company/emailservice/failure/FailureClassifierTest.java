@@ -149,7 +149,7 @@ class FailureClassifierTest {
     }
 
     /**
-     * Scenario: unknown template, missing variables, or template mode this slice cannot render.
+     * Scenario: unknown template, missing variables, or a template-mode reason string.
      * Expected: permanent. Rendering again will fail the same way.
      */
     @Test

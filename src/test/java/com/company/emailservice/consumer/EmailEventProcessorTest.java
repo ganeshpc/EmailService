@@ -29,6 +29,9 @@ import com.company.emailservice.send.OutboundMail;
 import com.company.emailservice.send.SendPermitUnavailableException;
 import com.company.emailservice.status.Claim;
 import com.company.emailservice.status.SendStatusRepository;
+import com.company.emailservice.template.RenderedEmail;
+import com.company.emailservice.template.TemplateRenderer;
+import com.company.emailservice.failure.TemplateException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.junit.jupiter.api.BeforeEach;
@@ -48,6 +51,7 @@ class EmailEventProcessorTest {
 
     private SendStatusRepository statuses;
     private AttachmentStore attachments;
+    private TemplateRenderer templates;
     private OutboundMail sender;
     private FailurePublisher publisher;
     private Acknowledgment acknowledgment;
@@ -61,6 +65,7 @@ class EmailEventProcessorTest {
     void setUp() {
         statuses = mock(SendStatusRepository.class);
         attachments = mock(AttachmentStore.class);
+        templates = mock(TemplateRenderer.class);
         sender = mock(OutboundMail.class);
         publisher = mock(FailurePublisher.class);
         acknowledgment = mock(Acknowledgment.class);
@@ -70,6 +75,7 @@ class EmailEventProcessorTest {
                 parser,
                 statuses,
                 new HtmlBodySanitizer(),
+                templates,
                 attachments,
                 sender,
                 new FailureClassifier(),
@@ -206,6 +212,7 @@ class EmailEventProcessorTest {
 
         verify(sender, never()).send(any(), anyString(), any());
         verify(attachments, never()).fetch(any(), any());
+        verify(templates, never()).render(any(), any(), anyInt(), any());
         verify(statuses, never()).markSent(anyString());
         verify(publisher, never()).publishDeadLetter(any(), any(), anyInt(), any(), any());
         verify(acknowledgment).acknowledge();
@@ -268,6 +275,42 @@ class EmailEventProcessorTest {
     }
 
     /**
+     * Scenario: template mode is missing a required variable.
+     * Expected: permanent failure before any attachment download, then the offset
+     * is committed. Retrying would fail the same way.
+     */
+    @Test
+    void templateFailureIsPermanentBeforeAttachments() {
+        when(templates.render(any(), any(), anyInt(), any()))
+                .thenThrow(new TemplateException("missing required variables: name"));
+
+        processor.process(EVENT_ID, templateEvent(), acknowledgment);
+
+        verify(attachments, never()).fetch(any(), any());
+        verify(sender, never()).send(any(), anyString(), any());
+        verify(statuses).markFailed(eq(EVENT_ID), contains("name"));
+        verify(acknowledgment).acknowledge();
+    }
+
+    /**
+     * Scenario: the template renders.
+     * Expected: render runs after the claim and before the attachment download.
+     */
+    @Test
+    void rendersAfterTheClaimAndBeforeAttachments() {
+        when(templates.render(any(), any(), anyInt(), any()))
+                .thenReturn(new RenderedEmail("Order 1042", "<p>Hi</p>", null));
+
+        processor.process(EVENT_ID, templateEvent(), acknowledgment);
+
+        InOrder order = inOrder(statuses, templates, attachments, sender);
+        order.verify(statuses).claim(anyString(), anyString(), any());
+        order.verify(templates).render(eq("order-service"), eq("order-shipped"), eq(1), any());
+        order.verify(attachments).fetch(any(), eq("order-service"));
+        order.verify(sender).send(any(), eq("<p>Hi</p>"), any());
+    }
+
+    /**
      * A small full-content event. The key used by the tests equals the event id.
      */
     private static String validEvent() {
@@ -279,6 +322,23 @@ class EmailEventProcessorTest {
                   "to": ["ganesh@example.com"],
                   "subject": "Hello",
                   "bodyHtml": "<p>Hello</p>"
+                }
+                """.formatted(EVENT_ID);
+    }
+
+    /**
+     * A template-mode event. The template itself is not in this test; the renderer is a fake.
+     */
+    private static String templateEvent() {
+        return """
+                {
+                  "eventId": "%s",
+                  "sourceService": "order-service",
+                  "schemaVersion": 1,
+                  "to": ["ganesh@example.com"],
+                  "templateId": "order-shipped",
+                  "templateVersion": 1,
+                  "data": { "orderNumber": "1042" }
                 }
                 """.formatted(EVENT_ID);
     }

@@ -93,7 +93,7 @@ class AttachmentTypeIntegrityTest {
         return new EmailContent(
                 "types-1", "order-service", null, null,
                 List.of("ganesh@example.com"), List.of(), List.of(),
-                "Types", "<p>Hi</p>", null, "normal", List.of());
+                "Types", "<p>Hi</p>", null, "normal", List.of(), null, null, null);
     }
 
     private static byte[] bytes(String text, int trailing) {

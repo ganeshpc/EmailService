@@ -2,6 +2,7 @@ package com.company.emailservice.event;
 
 import com.company.emailservice.config.EmailServiceProperties;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.networknt.schema.Error;
@@ -14,6 +15,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import org.springframework.stereotype.Component;
 
 /**
@@ -26,9 +28,10 @@ import org.springframework.stereotype.Component;
  *
  * <p>Rules the schema cannot express (recipient total, body size, the declared
  * attachment total, the Kafka key, priority against this topic) are checked in
- * code after the schema passes. Template mode is a valid event that this slice
- * cannot send yet; it becomes a permanent failure with that reason, not a retry.
- * Attachments are references only (the claim check pattern, see {@link AttachmentRef}).
+ * code after the schema passes. Template mode is a valid event: the content
+ * carries the template id, the version and the data, and the subject is filled
+ * in later, after the dedupe claim. Attachments are references only
+ * (the claim check pattern, see {@link AttachmentRef}).
  * The bytes are downloaded later, after the dedupe claim.
  */
 @Component
@@ -115,6 +118,24 @@ public class EmailEventParser {
             return new IncomingEmail(storageId, source, correlationId, ruleFailure, null);
         }
 
+        boolean templateMode = node.hasNonNull("templateId");
+        Map<String, Object> data = null;
+        String subject = null;
+        String bodyHtml = null;
+        String bodyText = null;
+        String templateId = null;
+        Integer templateVersion = null;
+        if (templateMode) {
+            // The subject is filled in after the dedupe claim. A duplicate whose row
+            // is already terminal never reaches that render.
+            templateId = node.get("templateId").asText();
+            templateVersion = node.get("templateVersion").asInt();
+            data = objectMapper.convertValue(node.get("data"), new TypeReference<Map<String, Object>>() {});
+        } else {
+            subject = node.get("subject").asText();
+            bodyHtml = node.get("bodyHtml").asText();
+            bodyText = text(node.get("bodyText"));
+        }
         EmailContent content = new EmailContent(
                 eventId,
                 node.get("sourceService").asText(),
@@ -123,11 +144,14 @@ public class EmailEventParser {
                 strings(node, "to"),
                 strings(node, "cc"),
                 strings(node, "bcc"),
-                node.get("subject").asText(),
-                node.get("bodyHtml").asText(),
-                text(node.get("bodyText")),
+                subject,
+                bodyHtml,
+                bodyText,
                 node.hasNonNull("priority") ? node.get("priority").asText() : "normal",
-                attachments(node));
+                attachments(node),
+                templateId,
+                templateVersion,
+                data);
         return new IncomingEmail(eventId, content.sourceService(), correlationId, null, content);
     }
 
@@ -163,12 +187,6 @@ public class EmailEventParser {
         if (attachmentBytes > properties.limits.maxAttachmentsTotalBytes) {
             return "attachments total " + attachmentBytes + " bytes, the maximum is "
                     + properties.limits.maxAttachmentsTotalBytes + " (20 MB)";
-        }
-
-        // Template mode is a legal event. This slice cannot render it, so it is a
-        // permanent failure until the template slice replaces this branch.
-        if (node.hasNonNull("templateId")) {
-            return "template mode is not supported yet";
         }
 
         // Priority has to match the topic. A missing priority means normal, so it

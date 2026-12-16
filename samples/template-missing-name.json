@@ -1,0 +1,14 @@
+{
+  "eventId": "template-missing-name",
+  "sourceService": "order-service",
+  "schemaVersion": 1,
+  "correlationId": "order-1043",
+  "priority": "normal",
+  "to": ["ganesh@example.com"],
+  "templateId": "order-shipped",
+  "templateVersion": 1,
+  "data": {
+    "orderNumber": "1043",
+    "trackingLink": "https://example.com/track/1043"
+  }
+}

@@ -32,7 +32,7 @@ public enum FailureKind {
      */
     ATTACHMENT,
 
-    /** Unknown template, missing variables, or template mode this slice cannot render. */
+    /** Unknown template, another service's template, missing variables, or a render failure. */
     TEMPLATE,
 
     /** The event itself is not valid: schema, code rules, or an unusable body. */

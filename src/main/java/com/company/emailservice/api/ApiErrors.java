@@ -40,7 +40,7 @@ public class ApiErrors {
     }
 
     /**
-     * {@code page} or {@code size} was not an integer.
+     * A path or query number was not an integer. The message names that parameter.
      *
      * @param ignored the mismatch; the message names the internal parameter and is not returned
      * @param request the call that failed
@@ -49,8 +49,9 @@ public class ApiErrors {
     @ExceptionHandler(MethodArgumentTypeMismatchException.class)
     public ResponseEntity<ProblemDetail> typeMismatch(
             MethodArgumentTypeMismatchException ignored, HttpServletRequest request) {
+        String name = ignored.getName() == null ? "value" : ignored.getName();
         ProblemDetail body = ProblemResponses.body(
-                request, HttpStatus.BAD_REQUEST, "page and size must be whole numbers");
+                request, HttpStatus.BAD_REQUEST, name + " must be a whole number");
         return ResponseEntity.badRequest()
                 .contentType(MediaType.APPLICATION_PROBLEM_JSON)
                 .body(body);

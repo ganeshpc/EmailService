@@ -128,7 +128,7 @@ class AttachmentHeapTest {
         return new EmailContent(
                 id, "order-service", null, null,
                 List.of("ganesh@example.com"), List.of(), List.of(),
-                "Big", "<p>x</p>", null, "normal", List.of());
+                "Big", "<p>x</p>", null, "normal", List.of(), null, null, null);
     }
 
     private static void writeSize(Path path, int size) throws IOException {

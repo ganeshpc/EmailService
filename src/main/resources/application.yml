@@ -92,6 +92,16 @@ email-service:
     temp-dir: ${java.io.tmpdir}/email-service-attachments
     # One S3 call, including the body. A hang becomes a temporary failure. Default 30 seconds.
     call-timeout: 30s
+  templates:
+    # How many immutable versions the render cache keeps. An entry is never stale.
+    # When full, the least recently used version is read from the database next time.
+    # Default 500. Unit: entries.
+    cache-size: 500
+    # Subject template and rendered subject, in characters. Default 500.
+    # A line break is rejected so the subject cannot start a second header.
+    max-subject-chars: 500
+    # Optional plain-text body, in bytes. Default 512000 (500 KB), the same cap as HTML.
+    max-text-bytes: 512000
   smtp:
     host: localhost
     port: 1025

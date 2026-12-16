@@ -8,6 +8,7 @@ import com.company.emailservice.config.ProtectionSettings;
 import com.company.emailservice.config.RetentionSettings;
 import com.company.emailservice.config.RetrySettings;
 import com.company.emailservice.config.SecuritySettings;
+import com.company.emailservice.config.TemplateSettings;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration;
@@ -17,7 +18,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
  * Starts the email service.
  *
  * <p>Kafka listeners keep the process reading {@code email.events.normal}. The
- * same process serves the status API. Callers authenticate with a bearer token,
+ * same process serves the status API and the template registry. Callers authenticate with a bearer token,
  * not a local user account, so the generated-password user auto-config is off.
  */
 @SpringBootApplication(exclude = UserDetailsServiceAutoConfiguration.class)
@@ -29,7 +30,8 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
     ProtectionSettings.class,
     SecuritySettings.class,
     ApiSettings.class,
-    RetentionSettings.class
+    RetentionSettings.class,
+    TemplateSettings.class
 })
 public class EmailServiceApplication {
 
