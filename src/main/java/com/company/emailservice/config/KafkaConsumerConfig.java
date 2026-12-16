@@ -1,5 +1,6 @@
 package com.company.emailservice.config;
 
+import io.micrometer.observation.ObservationRegistry;
 import java.time.Clock;
 import java.util.HashMap;
 import java.util.Map;
@@ -39,14 +40,16 @@ public class KafkaConsumerConfig {
      * @param consumerFactory Spring Boot's factory, already wired to the bootstrap
      *     servers and the string deserializers
      * @param protection normal-topic thread count
-     * @param kafkaProperties carries {@code spring.kafka.listener.auto-startup}
+     * @param kafkaProperties carries {@code spring.kafka.listener.auto-startup} and observation
+     * @param observations span registry; the listener reads {@code traceparent} from the record
      * @return the listener factory for {@code email.events.normal}
      */
     @Bean
     public ConcurrentKafkaListenerContainerFactory<String, String> kafkaListenerContainerFactory(
             ConsumerFactory<String, String> consumerFactory,
             ProtectionSettings protection,
-            KafkaProperties kafkaProperties) {
+            KafkaProperties kafkaProperties,
+            ObservationRegistry observations) {
         if (protection.getListenerConcurrency() < 1) {
             throw new IllegalStateException("email-service.protection.listener-concurrency must be at least 1");
         }
@@ -57,6 +60,7 @@ public class KafkaConsumerConfig {
         // The factory we build does not inherit Boot's listener settings on its own.
         factory.setAutoStartup(kafkaProperties.getListener().isAutoStartup());
         manualCommits(factory);
+        observe(factory, kafkaProperties, observations);
         return factory;
     }
 
@@ -65,12 +69,15 @@ public class KafkaConsumerConfig {
      * listener never holds a second record while the first is paused for its delay.
      *
      * @param consumerFactory the shared factory; its settings are copied, not changed
-     * @param kafkaProperties carries {@code spring.kafka.listener.auto-startup}
+     * @param kafkaProperties carries {@code spring.kafka.listener.auto-startup} and observation
+     * @param observations span registry, so a retry republish stays on the original trace
      * @return the listener factory named {@code retryKafkaListenerContainerFactory}
      */
     @Bean
     public ConcurrentKafkaListenerContainerFactory<String, String> retryKafkaListenerContainerFactory(
-            ConsumerFactory<String, String> consumerFactory, KafkaProperties kafkaProperties) {
+            ConsumerFactory<String, String> consumerFactory,
+            KafkaProperties kafkaProperties,
+            ObservationRegistry observations) {
         Map<String, Object> props = new HashMap<>(consumerFactory.getConfigurationProperties());
         props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, 1);
         props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
@@ -81,7 +88,25 @@ public class KafkaConsumerConfig {
         factory.setConcurrency(1);
         factory.setAutoStartup(kafkaProperties.getListener().isAutoStartup());
         manualCommits(factory);
+        observe(factory, kafkaProperties, observations);
         return factory;
+    }
+
+    /**
+     * Turns the listener observation on when configuration says so.
+     *
+     * <p>Boot applies {@code spring.kafka.listener.observation-enabled} only to the
+     * factory it builds. These factories are ours, so the flag has to be copied.
+     * The observation reads {@code traceparent} off the record and opens the
+     * consumer span in that trace. Retry publishes then write a new
+     * {@code traceparent} for the same trace.
+     */
+    private static void observe(
+            ConcurrentKafkaListenerContainerFactory<String, String> factory,
+            KafkaProperties kafkaProperties,
+            ObservationRegistry observations) {
+        factory.getContainerProperties().setObservationEnabled(kafkaProperties.getListener().isObservationEnabled());
+        factory.getContainerProperties().setObservationRegistry(observations);
     }
 
     /**

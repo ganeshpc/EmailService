@@ -17,7 +17,9 @@ import com.company.emailservice.failure.FailureClassifier;
 import com.company.emailservice.failure.FailurePublisher;
 import com.company.emailservice.failure.RetrySchedule;
 import com.company.emailservice.failure.SendFailureMonitor;
+import com.company.emailservice.observe.EventSignals;
 import com.company.emailservice.send.OutboundMail;
+import io.micrometer.observation.ObservationRegistry;
 import com.company.emailservice.status.Claim;
 import com.company.emailservice.status.SendStatusRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -91,7 +93,9 @@ class AttachmentCleanupTest {
                 mock(FailurePublisher.class),
                 new RetrySchedule(properties, new RetrySettings()),
                 mock(SendFailureMonitor.class),
-                properties);
+                properties,
+                mock(EventSignals.class),
+                ObservationRegistry.NOOP);
         processor.process(EVENT_ID, event(), mock(Acknowledgment.class));
         int left;
         try (var files = Files.newDirectoryStream(dir, "es-att-*")) {

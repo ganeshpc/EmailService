@@ -15,8 +15,12 @@ import com.company.emailservice.failure.FailureHeaders;
 import com.company.emailservice.failure.FailurePublisher;
 import com.company.emailservice.failure.RetrySchedule;
 import com.company.emailservice.failure.SendFailureMonitor;
+import com.company.emailservice.observe.EventMdc;
+import com.company.emailservice.observe.EventSignals;
 import com.company.emailservice.send.OutboundMail;
 import com.company.emailservice.send.SendPermitUnavailableException;
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
 import io.github.resilience4j.bulkhead.BulkheadFullException;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import com.company.emailservice.status.Claim;
@@ -77,6 +81,8 @@ public class EmailEventProcessor {
     private final RetrySchedule schedule;
     private final SendFailureMonitor monitor;
     private final EmailServiceProperties properties;
+    private final EventSignals signals;
+    private final ObservationRegistry observations;
 
     /**
      * @param parser schema and code-rule validation
@@ -90,6 +96,8 @@ public class EmailEventProcessor {
      * @param schedule which retry topic comes next
      * @param monitor notified after classification; the breaker already recorded the exception
      * @param properties topic names, used when a caller does not pass the source topic
+     * @param signals state log lines and meters
+     * @param observations parent of the render and S3 spans; the Kafka listener is the parent span
      */
     public EmailEventProcessor(
             EmailEventParser parser,
@@ -102,7 +110,9 @@ public class EmailEventProcessor {
             FailurePublisher publisher,
             RetrySchedule schedule,
             SendFailureMonitor monitor,
-            EmailServiceProperties properties) {
+            EmailServiceProperties properties,
+            EventSignals signals,
+            ObservationRegistry observations) {
         this.parser = parser;
         this.statuses = statuses;
         this.sanitizer = sanitizer;
@@ -114,6 +124,8 @@ public class EmailEventProcessor {
         this.schedule = schedule;
         this.monitor = monitor;
         this.properties = properties;
+        this.signals = signals;
+        this.observations = observations;
     }
 
     /**
@@ -145,43 +157,64 @@ public class EmailEventProcessor {
     public void process(
             String key, String payload, String sourceTopic, Headers headers, Acknowledgment acknowledgment) {
         IncomingEmail incoming = parser.parse(key, payload, sourceTopic);
+        String templateId = incoming.content() == null ? null : incoming.content().templateId();
+        EventMdc.put(
+                incoming.storageId() != null ? incoming.storageId() : key,
+                incoming.sourceService(),
+                incoming.correlationId(),
+                templateId);
+        try {
+            handle(key, payload, sourceTopic, headers, acknowledgment, incoming);
+        } finally {
+            EventMdc.clear();
+        }
+    }
+
+    /**
+     * The work of one record. {@link EventMdc} is already set and is cleared by the caller.
+     */
+    private void handle(
+            String key,
+            String payload,
+            String sourceTopic,
+            Headers headers,
+            Acknowledgment acknowledgment,
+            IncomingEmail incoming) {
+        signals.received();
         if (incoming.storageId() == null) {
             // No id means no status row. The dead letter topic still gets the bytes,
             // and the offset is committed so the partition is not stuck.
-            deadLetter(key, payload, headers, sourceTopic, classifier.classifyValidation(incoming.failureReason()));
-            log.info("dead lettered event with no usable id reason={}", incoming.failureReason());
+            ClassifiedFailure failure = classifier.classifyValidation(incoming.failureReason());
+            signals.failed(failure, incoming.sourceService());
+            deadLetter(key, payload, headers, sourceTopic, failure);
+            signals.deadLettered(failure);
             acknowledgment.acknowledge();
             return;
         }
-        log.info(
-                "received eventId={} sourceService={} correlationId={}",
-                incoming.storageId(),
-                incoming.sourceService(),
-                incoming.correlationId());
 
         // Permit and open-breaker checks happen before the row is inserted. A refusal
         // is not a send, so there is no status change and the offset stays put.
         if (incoming.sendable()) {
+            signals.validated();
             try {
                 sender.ensureCapacity(incoming.content().priority());
-            } catch (CallNotPermittedException | SendPermitUnavailableException | BulkheadFullException ex) {
-                log.info(
-                        "eventId={} not attempted ({}); no status change, offset not committed",
-                        incoming.storageId(),
-                        ex.getClass().getSimpleName());
+            } catch (CallNotPermittedException ex) {
+                signals.refusedByBreaker();
+                throw ex;
+            } catch (SendPermitUnavailableException | BulkheadFullException ex) {
+                signals.noPermit();
                 throw ex;
             }
         }
 
         Claim claim = statuses.claim(incoming.storageId(), incoming.sourceService(), incoming.correlationId());
         if (claim == Claim.TERMINAL) {
-            log.info("eventId={} already terminal; not sending", incoming.storageId());
             acknowledgment.acknowledge();
             return;
         }
 
         if (!incoming.sendable()) {
-            permanent(key, payload, headers, sourceTopic, incoming.storageId(),
+            permanent(key, payload, headers, sourceTopic, incoming.storageId(), incoming.sourceService(),
                     classifier.classifyValidation(incoming.failureReason()), acknowledgment);
             return;
         }
@@ -198,35 +231,39 @@ public class EmailEventProcessor {
             String safeHtml;
             if (content.templateId() != null) {
                 int version = content.templateVersion() == null ? 0 : content.templateVersion();
-                RenderedEmail rendered = templates.render(
-                        content.sourceService(), content.templateId(), version, content.data());
+                EmailContent current = content;
+                // No second timer is registered under these names, so the observation
+                // meter (tag error only) does not collide with one of ours.
+                RenderedEmail rendered = Observation.createNotStarted("email.render", observations)
+                        .observe(() -> templates.render(
+                                current.sourceService(), current.templateId(), version, current.data()));
                 content = content.withRendered(rendered.subject(), rendered.bodyHtml(), rendered.bodyText());
                 safeHtml = rendered.bodyHtml();
-                log.info("eventId={} rendered templateId={} version={}",
-                        content.eventId(), content.templateId(), version);
+                signals.rendered();
             } else {
                 safeHtml = sanitizer.sanitize(content.bodyHtml());
             }
-            int recipients = content.to().size() + content.cc().size() + content.bcc().size();
-            log.info("eventId={} sending recipients={} attachments={}",
-                    content.eventId(), recipients, content.attachments().size());
-            files = attachments.fetch(content.attachments(), content.sourceService());
+            // Always called, including an empty list. The store returns immediately then,
+            // and the existing order tests assert that this call still happens.
+            EmailContent current = content;
+            files = Observation.createNotStarted("email.s3", observations)
+                    .observe(() -> attachments.fetch(current.attachments(), current.sourceService()));
             sender.send(content, safeHtml, files);
-        } catch (CallNotPermittedException | SendPermitUnavailableException | BulkheadFullException ex) {
+        } catch (CallNotPermittedException ex) {
+            signals.refusedByBreaker();
+            throw ex;
+        } catch (SendPermitUnavailableException | BulkheadFullException ex) {
             // The row, if the claim inserted one, stays PENDING. Do not retry or dead-letter.
-            log.info(
-                    "eventId={} not attempted ({}); offset not committed",
-                    content.eventId(),
-                    ex.getClass().getSimpleName());
+            signals.noPermit();
             throw ex;
         } catch (RuntimeException ex) {
-            onSendFailure(key, payload, headers, sourceTopic, content.eventId(), ex, acknowledgment);
+            onSendFailure(key, payload, headers, sourceTopic, content, ex, acknowledgment);
             return;
         } finally {
             attachments.delete(files);
         }
         statuses.markSent(content.eventId());
-        log.info("eventId={} marked SENT", content.eventId());
+        signals.sent(content.sourceService());
         acknowledgment.acknowledge();
     }
 
@@ -240,11 +277,12 @@ public class EmailEventProcessor {
             String payload,
             Headers headers,
             String sourceTopic,
-            String eventId,
+            EmailContent content,
             RuntimeException failure,
             Acknowledgment acknowledgment) {
+        String eventId = content.eventId();
         if (classifier.redeliverInstead(failure)) {
-            log.warn("eventId={} infrastructure failure; offset left uncommitted", eventId);
+            log.warn("infrastructure failure; offset left uncommitted");
             throw failure;
         }
         ClassifiedFailure classified = classifier.classify(failure);
@@ -254,19 +292,11 @@ public class EmailEventProcessor {
         String original = FailureHeaders.originalTopic(headers, sourceTopic);
         Optional<String> next = schedule.nextTopic(classified.bucket(), failureCount);
         if (next.isEmpty()) {
-            permanent(key, payload, headers, sourceTopic, eventId, classified, acknowledgment);
+            permanent(key, payload, headers, sourceTopic, eventId, content.sourceService(), classified, acknowledgment);
             return;
         }
         publisher.publishRetry(key, payload, next.get(), failureCount, original, classified);
-        log.info(
-                "eventId={} retried bucket={} kind={} smtpReply={} attempt={} nextTopic={} reason={}",
-                eventId,
-                classified.bucket(),
-                classified.kind(),
-                smtpReply(classified),
-                failureCount,
-                next.get(),
-                classified.reason());
+        signals.retried(classified, failureCount, next.get(), content.sourceService());
         // The row stays PENDING. The commit waits until the retry publish has been acked,
         // which publishRetry does before returning.
         acknowledgment.acknowledge();
@@ -284,20 +314,15 @@ public class EmailEventProcessor {
             Headers headers,
             String sourceTopic,
             String eventId,
+            String sourceService,
             ClassifiedFailure classified,
             Acknowledgment acknowledgment) {
         int done = FailureHeaders.attempt(headers);
         String original = FailureHeaders.originalTopic(headers, sourceTopic);
         publisher.publishDeadLetter(key, payload, done, original, classified);
         statuses.markFailed(eventId, classified.reason());
-        log.info(
-                "eventId={} dead lettered bucket={} kind={} smtpReply={} attempt={} reason={}",
-                eventId,
-                classified.bucket(),
-                classified.kind(),
-                smtpReply(classified),
-                done,
-                classified.reason());
+        signals.failed(classified, sourceService);
+        signals.deadLettered(classified);
         acknowledgment.acknowledge();
     }
 
@@ -309,9 +334,5 @@ public class EmailEventProcessor {
                 FailureHeaders.attempt(headers),
                 FailureHeaders.originalTopic(headers, sourceTopic),
                 classified);
-    }
-
-    private static String smtpReply(ClassifiedFailure classified) {
-        return classified.smtpReplyCode() == null ? "-" : classified.smtpReplyCode().toString();
     }
 }

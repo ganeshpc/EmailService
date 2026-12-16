@@ -9,6 +9,7 @@ import com.company.emailservice.config.RetentionSettings;
 import com.company.emailservice.config.RetrySettings;
 import com.company.emailservice.config.SecuritySettings;
 import com.company.emailservice.config.TemplateSettings;
+import com.company.emailservice.observe.ObservabilitySettings;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration;
@@ -31,7 +32,8 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
     SecuritySettings.class,
     ApiSettings.class,
     RetentionSettings.class,
-    TemplateSettings.class
+    TemplateSettings.class,
+    ObservabilitySettings.class
 })
 public class EmailServiceApplication {
 

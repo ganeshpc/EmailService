@@ -25,7 +25,9 @@ import com.company.emailservice.failure.FailureClassifier;
 import com.company.emailservice.failure.FailurePublisher;
 import com.company.emailservice.failure.RetrySchedule;
 import com.company.emailservice.failure.SendFailureMonitor;
+import com.company.emailservice.observe.EventSignals;
 import com.company.emailservice.send.OutboundMail;
+import io.micrometer.observation.ObservationRegistry;
 import com.company.emailservice.send.SendPermitUnavailableException;
 import com.company.emailservice.status.Claim;
 import com.company.emailservice.status.SendStatusRepository;
@@ -82,7 +84,9 @@ class EmailEventProcessorTest {
                 publisher,
                 new RetrySchedule(properties, new RetrySettings()),
                 mock(SendFailureMonitor.class),
-                properties);
+                properties,
+                mock(EventSignals.class),
+                ObservationRegistry.NOOP);
         when(statuses.claim(anyString(), anyString(), any())).thenReturn(Claim.FRESH);
         when(attachments.fetch(any(), any())).thenReturn(java.util.List.of());
     }

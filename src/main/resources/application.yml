@@ -26,6 +26,11 @@ spring:
         max.block.ms: 10000
     listener:
       ack-mode: manual_immediate
+      # Puts the consumer in a span and reads traceparent from the record headers.
+      observation-enabled: true
+    template:
+      # Writes traceparent on retry, dead-letter and republish records.
+      observation-enabled: true
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/emailservice}
     username: ${DB_USER:emailservice}
@@ -42,18 +47,44 @@ server:
     include-stacktrace: never
     include-binding-errors: never
 
-# Health only. Metrics, info and the other actuator endpoints stay off until slice 7.
-# An open circuit breaker is not a health check; nothing here wires one in.
+# Health stays on the application port and does not look at the circuit breaker.
+# Prometheus is also registered, and the API chain refuses it. Scrapes use the
+# extra port email-service.observability.metrics-port, which the load balancer
+# does not route to.
 management:
   endpoints:
     web:
       exposure:
-        include: health
+        include: health,prometheus
   endpoint:
     health:
       show-details: never
       probes:
         enabled: false
+  tracing:
+    # 10 percent. At the full 50 emails per second that is about 5 traces a second.
+    # The local profile sets 1.0 so a single send shows up in Jaeger.
+    sampling:
+      probability: 0.1
+  otlp:
+    tracing:
+      # Jaeger on the compose stack. Override in production.
+      endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://localhost:4318/v1/traces}
+  cloudwatch:
+    metrics:
+      export:
+        # Off until the task role can publish. Set true to send the three alarm metrics.
+        enabled: false
+        # Namespace for email.circuit.breaker.open.value, email.dlt.count
+        # and email.send.failure.rate.value. Micrometer adds the suffix.
+        namespace: email-service
+logging:
+  # Production JSON. Boot's built-in logstash formatter. MDC and key-value pairs
+  # become fields on the object. No extra encoder library. The local profile
+  # turns this off so a laptop log stays one line a person can read.
+  structured:
+    format:
+      console: logstash
 
 email-service:
   # One prefix. Listeners append -normal, -retry and (slice 8) -high.
@@ -155,6 +186,23 @@ email-service:
     max-page-size: 100
     # Longest from/to window on GET /emails/failures.
     max-range: 7d
+  observability:
+    # Distinct sourceService metric tags. Past this, new names are tagged other.
+    # The name is publisher input, so an uncapped tag is an unbounded time series.
+    max-source-services: 50
+    # Empty disables SNS alerts. Production sets the topic ARN. Local uses LocalStack.
+    alert-topic-arn: ""
+    alert-endpoint: ""
+    alert-access-key: ""
+    alert-secret-key: ""
+    alert-region: us-east-1
+    # At most one dead-letter alert per window. The text is a count.
+    alert-window: 1m
+    # How often lag gauges are read from the broker.
+    lag-interval: 30s
+    lag-probe-enabled: true
+    # Prometheus scrape port. Not routed by the API load balancer.
+    metrics-port: 8081
   retention:
     # Rows whose updated_at is older than this are deleted, including old PENDING.
     period: 30d

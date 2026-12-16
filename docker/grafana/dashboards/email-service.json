@@ -1,0 +1,43 @@
+{
+  "uid": "email-service",
+  "title": "Email service",
+  "schemaVersion": 39,
+  "timezone": "browser",
+  "refresh": "15s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1, "type": "timeseries", "title": "Send rate", "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum by (sourceService) (rate(email_send_total[1m]))", "refId": "A" }]
+    },
+    {
+      "id": 2, "type": "timeseries", "title": "Send latency", "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "histogram_quantile(0.95, sum by (le) (rate(email_smtp_seconds_bucket{outcome=\"success\"}[5m])))", "refId": "A" }]
+    },
+    {
+      "id": 3, "type": "timeseries", "title": "Failures by bucket", "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum by (bucket) (rate(email_failure_total[1m]))", "refId": "A" }]
+    },
+    {
+      "id": 4, "type": "stat", "title": "Dead letters", "gridPos": { "h": 8, "w": 6, "x": 12, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "email_dlt_total", "refId": "A" }]
+    },
+    {
+      "id": 5, "type": "stat", "title": "Breaker open", "gridPos": { "h": 8, "w": 6, "x": 18, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "email_circuit_breaker_open", "refId": "A" }]
+    },
+    {
+      "id": 6, "type": "timeseries", "title": "Consumer lag and retry depth", "gridPos": { "h": 8, "w": 24, "x": 0, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "email_consumer_lag", "refId": "A" },
+        { "expr": "email_retry_depth", "refId": "B" }
+      ]
+    }
+  ]
+}

@@ -1,6 +1,8 @@
 package com.company.emailservice.send;
 
 import com.company.emailservice.attachment.StoredAttachment;
+import com.company.emailservice.observe.AlertPublisher;
+import com.company.emailservice.observe.EmailMetrics;
 import com.company.emailservice.config.CapacityPlan;
 import com.company.emailservice.config.ProtectionSettings;
 import com.company.emailservice.event.EmailContent;
@@ -13,6 +15,10 @@ import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
 import io.github.resilience4j.ratelimiter.RateLimiter;
 import io.github.resilience4j.ratelimiter.RateLimiterConfig;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
 import jakarta.annotation.PostConstruct;
 import java.time.Duration;
 import java.util.List;
@@ -63,6 +69,10 @@ public class ProtectedSend implements OutboundMail {
     private final Bulkhead bulkhead;
     private final CircuitBreaker circuitBreaker;
     private final LongAdder permitTimeouts = new LongAdder();
+    private final EmailMetrics metrics;
+    private final AlertPublisher alerts;
+    private final ObservationRegistry observations;
+    private final MeterRegistry meters;
 
     /**
      * @param smtp the pooled mailer call
@@ -70,13 +80,21 @@ public class ProtectedSend implements OutboundMail {
      * @param plan per-instance rate and connection count
      * @param protection timeouts, window and listener settings
      * @param listeners registry used to pause and resume the main container
+     * @param metrics SMTP timer
+     * @param alerts breaker open and close alerts
+     * @param observations parent of the SMTP span
+     * @param meters registry for the breaker gauge
      */
     public ProtectedSend(
             SmtpEmailSender smtp,
             FailureClassifier classifier,
             CapacityPlan plan,
             ProtectionSettings protection,
-            KafkaListenerEndpointRegistry listeners) {
+            KafkaListenerEndpointRegistry listeners,
+            EmailMetrics metrics,
+            AlertPublisher alerts,
+            ObservationRegistry observations,
+            MeterRegistry meters) {
         this.smtp = smtp;
         this.classifier = classifier;
         this.listeners = listeners;
@@ -89,6 +107,10 @@ public class ProtectedSend implements OutboundMail {
                 .maxConcurrentCalls(plan.connections())
                 .maxWaitDuration(protection.getPermitTimeout())
                 .build());
+        this.metrics = metrics;
+        this.alerts = alerts;
+        this.observations = observations;
+        this.meters = meters;
         this.circuitBreaker = CircuitBreaker.of("smtp-send", CircuitBreakerConfig.custom()
                 .failureRateThreshold(protection.getFailureRateThreshold())
                 .slidingWindowSize(protection.getSlidingWindowSize())
@@ -107,12 +129,22 @@ public class ProtectedSend implements OutboundMail {
      */
     @PostConstruct
     public void watchBreaker() {
+        Gauge.builder("email.circuit.breaker.open", circuitBreaker,
+                        breaker -> breaker.getState() == CircuitBreaker.State.OPEN ? 1.0 : 0.0)
+                .description("1 when the SMTP circuit breaker is open, otherwise 0")
+                .tag("breaker", "smtp")
+                .register(meters);
         circuitBreaker.getEventPublisher().onStateTransition(event -> {
             CircuitBreaker.State to = event.getStateTransition().getToState();
             log.info("circuit breaker {}", event.getStateTransition());
             if (to == CircuitBreaker.State.OPEN) {
                 log.info("circuit breaker open; pausing the main listener. Events stay on the topic.");
+                alerts.breakerOpened();
                 pauseMain(true);
+            } else if (to == CircuitBreaker.State.CLOSED) {
+                log.info("circuit breaker closed; resuming the main listener");
+                alerts.breakerClosed();
+                pauseMain(false);
             } else {
                 log.info("circuit breaker {}; resuming the main listener", to);
                 pauseMain(false);
@@ -150,8 +182,19 @@ public class ProtectedSend implements OutboundMail {
     @Override
     public void send(EmailContent content, String sanitizedHtml, List<StoredAttachment> attachments) {
         bulkhead.acquirePermission();
+        long started = System.nanoTime();
         try {
-            circuitBreaker.executeRunnable(() -> smtp.send(content, sanitizedHtml, attachments));
+            // The trace span stays "email.smtp". The observation name must not be
+            // that: Micrometer would register a timer of the same name tagged only
+            // "error", then ignore the histogram timer with sourceService and outcome.
+            Observation.createNotStarted(EmailMetrics.SMTP_OBSERVATION, observations)
+                    .contextualName("email.smtp")
+                    .observe(() -> circuitBreaker.executeRunnable(
+                            () -> smtp.send(content, sanitizedHtml, attachments)));
+            metrics.smtp(content.sourceService(), "success", System.nanoTime() - started);
+        } catch (RuntimeException ex) {
+            metrics.smtp(content.sourceService(), "failure", System.nanoTime() - started);
+            throw ex;
         } finally {
             bulkhead.releasePermission();
         }

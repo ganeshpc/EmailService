@@ -2,7 +2,7 @@
 
 Other services publish an email event to Kafka. This service validates it, sends it through the company mail server, and records whether the send worked. Publishers own consent and unsubscribes. This service does not look up users.
 
-This repository is slices 1 to 6 of the design in `docs/design.md`: full-content and template mail on the normal topic, with dedupe, retries, a dead letter topic, a per-instance rate limit, a circuit breaker that pauses the main listener, a status API, S3 attachments, and a template registry. Tracing and the high-priority consumer are not built yet. The project layout and the local stack already have a place for them.
+This repository is slices 1 to 7 of the design in `docs/design.md`: full-content and template mail on the normal topic, with dedupe, retries, a dead letter topic, a per-instance rate limit, a circuit breaker that pauses the main listener, a status API, S3 attachments, a template registry, and observability (structured logs, metrics, alerts, tracing). The high-priority consumer is not built yet.
 
 ## Architecture
 
@@ -287,7 +287,7 @@ The window is the last 10 calls (`sliding-window-size`). The breaker will not op
 
 A permit timeout and a call the breaker refuses (`CallNotPermittedException`) are not send failures. The offset is not committed.
 
-`/actuator/health` is the only actuator endpoint for now. An open breaker does not mark it DOWN. ECS would replace the task during a mail outage, and the replacement would fail the same way. The process is up. An open breaker is an alert, not a failed health check. Metrics arrive in slice 7.
+`/actuator/health` stays on the application port and does not look at the breaker. An open breaker does not mark it DOWN. ECS would replace the task during a mail outage, and the replacement would fail the same way. The process is up. An open breaker is an alert, not a failed health check. Prometheus is on a second port. See [Observability](#observability).
 
 ### Watch the breaker locally
 
@@ -311,6 +311,131 @@ Start Mailpit. Within about 30 seconds the log shows the breaker leaving OPEN, t
 docker compose start mailpit
 curl -s localhost:8025/api/v1/messages
 ```
+
+## Observability
+
+### Logs
+
+Production writes one JSON object per line, using Spring Boot's built-in `logstash` formatter (`logging.structured.format.console=logstash`). Each object has `@timestamp`, `message`, `logger_name`, `level`, the MDC fields, and any key-value pairs from that line. No extra encoder library.
+
+The `local` profile turns structured logging off and prints one readable line, with the MDC map and the key-value pairs at the end. To see the production JSON locally:
+
+```bash
+LOGGING_STRUCTURED_FORMAT_CONSOLE=logstash ./mvnw spring-boot:run -Dspring-boot.run.profiles=local
+```
+
+MDC (mapped diagnostic context) is a small map stored on the thread. Every log line written on that thread copies the map in, so the ids do not have to be repeated in the message. At the start of each event, on the main topics and on the retry topic, the service puts in:
+
+| Field | When it is set |
+| --- | --- |
+| `eventId` | always; the Kafka key if the body has no usable id |
+| `sourceService` | always; empty when the event has none |
+| `correlationId` | always; empty when the event has none |
+| `templateId` | only when the event names a template |
+
+The map is cleared when handling finishes, including when the method throws and when a retry is republished. The next event on the same thread does not keep the previous ids.
+
+Each state is one line, and the message is the state name: `received`, `validated`, `rendered`, `sent`, `failed`, `retried`, `dead lettered`, `refused-by-breaker`, `no-permit`. A failure also has `reason`, `smtpReply` (the code, or `-`), and `bucket` (`TEMPORARY`, `PERMANENT`, or `UNKNOWN`). A retry also has `attempt` and `nextTopic`.
+
+Recipient addresses are masked (`g***@example.com`), including addresses that appear inside a failure reason. The body, the rendered output, the template data, and attachment bytes are not logged.
+
+### Metrics
+
+Micrometer meters, scraped by Prometheus. Where a meter is tagged `sourceService`, the value is whatever the publisher wrote. Each distinct value is its own time series, so a publisher that invents a new name per event would fill the metrics backend. After `email-service.observability.max-source-services` names (default 50), further names are recorded as `other`. Names already accepted stay themselves. A blank name is `unknown`.
+
+| Meter | Prometheus name | Type | Tags | Meaning |
+| --- | --- | --- | --- | --- |
+| `email.send` | `email_send_total` | counter | `sourceService` | Accepted SMTP sends. The send rate. |
+| `email.smtp` | `email_smtp_seconds_bucket`, `_count`, `_sum`, `_max` | histogram timer | `sourceService`, `outcome` (`success` or `failure`) | How long the SMTP call took. Buckets are on, so a p95 is possible. The trace span is also called `email.smtp`. The observation that creates the span is named `smtp.call` and is denied, so it is not exported. One name for both made Micrometer keep only a timer tagged `error` and drop this histogram. |
+| `email.failure` | `email_failure_total` | counter | `bucket`, `sourceService` | Failures split into `TEMPORARY`, `PERMANENT`, and `UNKNOWN`. |
+| `email.dlt` | `email_dlt_total` | counter | none | Events published to the dead letter topic. Nothing consumes that topic, so this is not a lag. |
+| `email.send.failure.rate` | `email_send_failure_rate_percent` | gauge | none | Percent of SMTP outcomes that failed in the last 60 seconds on this instance. The Prometheus name ends in `_percent` because the meter's base unit is `percent`. |
+| `email.circuit.breaker.open` | `email_circuit_breaker_open` | gauge | `breaker=smtp` | 1 when the breaker is OPEN, 0 when it is closed or half-open. |
+| `email.consumer.lag` | `email_consumer_lag` | gauge | `topic=normal` or `high` | End offset minus the group's committed offset. The high group has no listener until slice 8, so its lag is the unconsumed log (0 while the topic is empty). |
+| `email.retry.depth` | `email_retry_depth` | gauge | `topic=retry-30s`, `retry-5m`, or `retry-1h` | The same measurement on the retry group. |
+
+Render and the S3 download also export the timers Micrometer creates for those observations: `email_render_seconds` and `email_s3_seconds` (count, sum, and max, tag `error` only, no histogram buckets), plus the long-task timers `email_render_active_seconds` and `email_s3_active_seconds`. No second meter is registered under those names, so they do not collide.
+
+The three production alarms (Terraform, another branch) read CloudWatch, not Prometheus. The CloudWatch registry is off unless `management.cloudwatch.metrics.export.enabled=true`. The namespace is `management.cloudwatch.metrics.export.namespace` (default `email-service`). Micrometer appends `.value` to a gauge and `.count` to a counter, so the alarm metrics are:
+
+| Alarm | CloudWatch metric | Dimensions | Reading |
+| --- | --- | --- | --- |
+| Breaker open | `email.circuit.breaker.open.value` | `breaker=smtp` | Gauge. 1 means open. Alarm at `>= 1`. |
+| Dead letters per minute | `email.dlt.count` | none | Counter. Use the per-step delta, not the lifetime total. |
+| Send failure rate | `email.send.failure.rate.value` | none | Gauge, percent, last 60 seconds on this instance. |
+
+A lifetime ratio would not match a per-minute alarm. The same numbers can be rebuilt in CloudWatch metric math as `100 * DIFF(email.failure) / (DIFF(email.failure) + DIFF(email.send))` if a gauge on one instance is the wrong shape. The gauge is what this service publishes.
+
+### Where metrics are exposed
+
+The API gateway and the internal load balancer forward every path on the application port, so `/actuator/prometheus` cannot live there. Health has to stay on that port, because that is what the load balancer calls. The process opens a second connector on `email-service.observability.metrics-port` (default 8081). Same application, two ports. The load balancer does not route to 8081.
+
+On port 8080, `/actuator/health` is open and `/actuator/prometheus` is refused (401 without a token, 403 with one). On port 8081, only `/actuator/prometheus` is open. Setting `management.server.port` was not used, because that would move health off the application port as well.
+
+Local Prometheus scrapes `host.docker.internal:8081`. The app runs on the host, not in Compose.
+
+### Alerts
+
+The service publishes to one SNS topic, `email-service.observability.alert-topic-arn`. An empty ARN disables the path. Publishing uses the AWS SDK default credential chain (the task role in production). It does not call the mail server. A failed or slow publish is logged and dropped. It does not fail the send and it does not hold the listener. The call has a 2 second timeout and runs on one background thread. A full queue (32) drops the alert.
+
+Coalescing, so a burst is not one message per event:
+
+- Circuit breaker: one alert when it opens, one when it closes. Half-open does not send another. Subjects: `circuit breaker open`, `circuit breaker closed`.
+- Dead letters: the first event in a quiet period is published immediately, with a count of 1. Further events inside `email-service.observability.alert-window` (default 1 minute; 15 seconds in the local profile) only add to a count. When the window has elapsed, one alert carries that leftover count. A burst is at most two alerts, a window apart. Subject: `dead letter`. The text is `N email event(s) reached the dead letter topic`.
+
+Alert text has no recipient address and no body.
+
+In AWS the topic fans out to Teams (that subscription is Terraform, not this service). CloudWatch alarms on the three metrics above go to SNS the same way, from the alarm, not from the app.
+
+Locally the topic is LocalStack. `scripts/create-alerts.sh` creates `email-service-alerts` and an SQS queue of the same name subscribed to it. After a dead-lettered event (for example `samples/invalid-missing-to.json`):
+
+```bash
+docker compose exec localstack awslocal sqs receive-message \
+  --queue-url http://localhost:4566/000000000000/email-service-alerts
+```
+
+The first dead letter publishes immediately. A second one in the same window shows up after the local window (15 seconds), as a count.
+
+### Tracing
+
+Micrometer Tracing with the OpenTelemetry bridge. Spans go to Jaeger over OTLP (`management.otlp.tracing.endpoint`, default `http://localhost:4318/v1/traces`).
+
+The trace id is not in the JSON. It is a Kafka header named `traceparent` (the W3C form: version, trace id, parent span id, flags). The listener is in an observation, so it reads that header and starts its span in the same trace. The Kafka template is also in an observation, and the retry publisher writes `traceparent` from the span that is handling the event. A retry, and the later republish to the main topic, stay on the publisher's trace.
+
+Render, the S3 download, and the SMTP send are child spans named `email.render`, `email.s3`, and `email.smtp`.
+
+Sampling is `management.tracing.sampling.probability`. Production default is `0.1` (about 5 traces a second at 50 emails a second). The local profile sets `1.0` so one send is visible. A sampled incoming `traceparent` is kept.
+
+Actuator requests on either port are left out of tracing. A request whose path starts with `/actuator` is skipped, including the security observations created while that request is on the thread, so a Prometheus scrape on 8080 or 8081 does not become a trace. Scheduled tasks are left out the same way (`task ...` and `tasks.scheduled...`): the alert flush and the lag probe. Skipping the observation exports no span. The jobs still run, still log, and still update the lag gauges and publish alerts. HTTP API requests and the Kafka event spans stay in tracing and follow the sample rate above.
+
+### Look locally
+
+With the compose stack and the app on the `local` profile:
+
+| What | Where |
+| --- | --- |
+| Grafana, dashboard "Email service" | http://localhost:3000 (admin/admin; anonymous viewers can open it) |
+| Prometheus targets and queries | http://localhost:9090 |
+| Jaeger | http://localhost:16686 |
+| Health | http://localhost:8080/actuator/health |
+| Prometheus text | http://localhost:8081/actuator/prometheus |
+
+```bash
+curl -sG http://localhost:9090/api/v1/query --data-urlencode 'query=email_send_total'
+curl -sG http://localhost:9090/api/v1/query --data-urlencode 'query=email_failure_total'
+curl -s http://localhost:9090/api/v1/targets
+curl -s 'http://localhost:3000/api/search?type=dash-db'
+curl -s http://localhost:16686/api/v3/services
+curl -sG http://localhost:16686/api/v3/traces \
+  --data-urlencode 'query.serviceName=email-service' \
+  --data-urlencode 'query.startTimeMin=2026-12-16T00:00:00Z' \
+  --data-urlencode 'query.startTimeMax=2026-12-17T23:59:59Z' \
+  --data-urlencode 'query.searchDepth=20'
+```
+
+Jaeger 2.23 serves traces on `/api/v3`, not the older `/api/traces` path. The UI is still http://localhost:16686. The consumer span is named `<topic> receive` (for example `email.events.normal receive`). Render, S3 and SMTP are child spans `email.render`, `email.s3` and `email.smtp`.
+
+The dashboard has send rate, SMTP latency (p95), failures by bucket, the dead-letter count, consumer lag and retry depth, and whether the breaker is open. The latency panel is `histogram_quantile(0.95, sum by (le) (rate(email_smtp_seconds_bucket{outcome="success"}[5m])))`, the p95 of successful SMTP calls over the last 5 minutes. When nothing was sent in that window the quantile is undefined and the panel shows a gap, which is the honest answer: there was no latency to measure. (A quantile over all buckets since start-up would never be empty, but it would also hide a recent slowdown behind hours of history.)
 
 ## REST API
 
@@ -423,14 +548,15 @@ docker compose down -v
 
 | Service | Address | What it is for |
 | --- | --- | --- |
-| App | http://localhost:8080 | status API and `/actuator/health`, once the process is running |
+| App API | http://localhost:8080 | status API and `/actuator/health`. Prometheus on this port is refused |
+| App metrics | http://localhost:8081 | `/actuator/prometheus`, scraped by Prometheus. Not routed by the API load balancer |
 | Kafka | `localhost:9092` | The app and `scripts/publish` |
 | Postgres | `localhost:5432` | database `emailservice`, user and password `emailservice` |
 | Mailpit | SMTP `localhost:1025`, web http://localhost:8025 | the local mail server |
 | LocalStack | http://localhost:4566 | S3, for the attachments slice. Image `localstack/localstack:4.14.0`: later images exit unless `LOCALSTACK_AUTH_TOKEN` is set |
-| Jaeger | http://localhost:16686 | traces, for the observability slice |
-| Prometheus | http://localhost:9090 | metrics, for the observability slice |
-| Grafana | http://localhost:3000 | user `admin`, password `admin` |
+| Jaeger | http://localhost:16686 | traces. OTLP HTTP is `localhost:4318` |
+| Prometheus | http://localhost:9090 | scrapes the app on host port 8081 |
+| Grafana | http://localhost:3000 | user `admin`, password `admin`. Anonymous viewers can open the provisioned dashboard |
 
 These passwords are for the local stack only. Production reads the mail password from Secrets Manager and does not store keys for S3.
 
@@ -456,6 +582,7 @@ src/main/java/com/company/emailservice/
   failure/         classification, retry topics, dead letter topic
   status/          send_status row, dedupe insert, 30 day expiry
   send/            SMTP, rate limiter, bulkhead, circuit breaker
+  observe/         structured logs, meters, SNS alerts, topic lag
   consumer/        normal-topic listener and the per-event flow
 src/main/resources/schemas/email-event.schema.json
 src/main/resources/db/migration/   Flyway: send_status, then template_owner and template_version
@@ -467,6 +594,7 @@ scripts/mint-token                 print a one-hour dev JWT for the local API
 scripts/register-template          register one template version as a service
 scripts/create-topics.sh           the six topics, used by compose
 scripts/create-bucket.sh           LocalStack ready-hook for the attachments bucket
+scripts/create-alerts.sh           LocalStack ready-hook for the alert topic and its queue
 scripts/upload-attachment          upload a local file to <service>/<name>
 samples/                           full-content, template, invalid, and attachment events
 ```
@@ -478,3 +606,5 @@ Packages are by feature, not by layer. The base package is `com.company.emailser
 Topic names, limits, timeouts, SMTP settings, retry delays and the template cache are `email-service.*` in `application.yml`. Defaults match the design table. The render cache holds 500 versions (`email-service.templates.cache-size`). A subject template is at most 500 characters (`max-subject-chars`). The plain-text body cap is 512000 bytes (`max-text-bytes`), the same 500 KB as HTML. The `local` profile points at the compose ports on localhost. The producer uses `acks=all` and idempotence, and gives up a metadata wait after 10 seconds so a down broker redelivers the event instead of pinning the listener.
 
 The HTML body limit is 500 KB measured as 512000 bytes (`500 * 1024`). Connect timeout defaults to 5 seconds and read timeout to 10 seconds; the design requires the timeouts and does not pick the numbers. Each instance's SMTP pool is the capacity split: 5 connections when four instances share the server's 20. The pool size is set by `email-service.capacity` (see "Protection").
+
+Observability settings are `email-service.observability.*` (source-service cap, alert topic, coalesce window, lag interval, metrics port). Tracing sample rate is `management.tracing.sampling.probability` (0.1 in production, 1.0 locally). CloudWatch export is `management.cloudwatch.metrics.export.enabled`, default false. See [Observability](#observability).

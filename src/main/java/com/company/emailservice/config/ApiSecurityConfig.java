@@ -16,6 +16,8 @@ import org.springframework.core.env.Environment;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import com.company.emailservice.observe.ObservabilitySettings;
+import org.springframework.core.annotation.Order;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
@@ -49,7 +51,7 @@ import org.springframework.util.StringUtils;
  * same way. The process is up. Breaker state is an alert for slice 7, not liveness.
  */
 @Configuration
-@EnableConfigurationProperties(SecuritySettings.class)
+@EnableConfigurationProperties({SecuritySettings.class, ObservabilitySettings.class})
 public class ApiSecurityConfig {
 
     private static final Logger log = LoggerFactory.getLogger(ApiSecurityConfig.class);
@@ -59,22 +61,26 @@ public class ApiSecurityConfig {
 
     private final ObjectMapper objectMapper;
     private final SecuritySettings security;
+    private final ObservabilitySettings observability;
 
     /**
      * @param objectMapper writes problem documents for 401 and 403
      * @param security claim name and the optional dev key
      */
-    public ApiSecurityConfig(ObjectMapper objectMapper, SecuritySettings security) {
+    public ApiSecurityConfig(
+            ObjectMapper objectMapper, SecuritySettings security, ObservabilitySettings observability) {
         this.objectMapper = objectMapper;
         this.security = security;
+        this.observability = observability;
     }
 
     /**
-     * Health is anonymous. Everything else needs a token whose service-name claim
-     * is present. The claim value becomes {@link Authentication#getName()}.
+     * Health is anonymous. Prometheus is refused on this port. Everything else
+     * needs a token whose service-name claim is present. The claim value becomes
+     * {@link Authentication#getName()}.
      *
      * @param http security builder
-     * @return the only filter chain
+     * @return the API filter chain
      * @throws Exception when the builder rejects a setting
      */
     @Bean
@@ -84,11 +90,35 @@ public class ApiSecurityConfig {
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/actuator/health", "/actuator/health/**").permitAll()
+                        .requestMatchers("/actuator/prometheus").denyAll()
                         .anyRequest().authenticated())
                 .oauth2ResourceServer(oauth2 -> oauth2
                         .jwt(jwt -> jwt.jwtAuthenticationConverter(this::serviceAuthentication))
                         .authenticationEntryPoint(this::unauthorized)
                         .accessDeniedHandler(this::forbidden));
+        return http.build();
+    }
+
+    /**
+     * The metrics port. Prometheus is anonymous here. Every other path is
+     * refused, including the API, so this port is not a second front door.
+     * The load balancer does not route to it.
+     *
+     * @param http security builder
+     * @return the metrics-port chain, checked before the API chain
+     * @throws Exception when the builder rejects a setting
+     */
+    @Bean
+    @Order(0)
+    public SecurityFilterChain metricsPortSecurity(HttpSecurity http) throws Exception {
+        int port = observability.getMetricsPort();
+        http
+                .securityMatcher(request -> request.getLocalPort() == port)
+                .csrf(AbstractHttpConfigurer::disable)
+                .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .authorizeHttpRequests(auth -> auth
+                        .requestMatchers("/actuator/prometheus").permitAll()
+                        .anyRequest().denyAll());
         return http.build();
     }
 

@@ -4,6 +4,9 @@ import com.company.emailservice.config.EmailServiceProperties;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.tracing.Tracer;
+import io.micrometer.tracing.propagation.Propagator;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.concurrent.ExecutionException;
@@ -13,6 +16,7 @@ import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.header.internals.RecordHeaders;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
 import org.springframework.stereotype.Component;
@@ -43,6 +47,8 @@ public class FailurePublisher {
     private final RetrySchedule schedule;
     private final ObjectMapper objectMapper;
     private final Clock clock;
+    private final ObjectProvider<Tracer> tracer;
+    private final ObjectProvider<Propagator> propagator;
 
     /**
      * @param kafka producer; {@code acks=all} and idempotence come from configuration
@@ -50,18 +56,24 @@ public class FailurePublisher {
      * @param schedule delay and jitter for the due-time header
      * @param objectMapper reads the priority field without changing the body
      * @param clock source of "now" for the due time and the dead-letter timestamp
+     * @param tracer current span, when tracing is on; empty when it is not
+     * @param propagator writes {@code traceparent} onto the outgoing record
      */
     public FailurePublisher(
             KafkaTemplate<String, String> kafka,
             EmailServiceProperties properties,
             RetrySchedule schedule,
             ObjectMapper objectMapper,
-            Clock clock) {
+            Clock clock,
+            ObjectProvider<Tracer> tracer,
+            ObjectProvider<Propagator> propagator) {
         this.kafka = kafka;
         this.properties = properties;
         this.schedule = schedule;
         this.objectMapper = objectMapper;
         this.clock = clock;
+        this.tracer = tracer;
+        this.propagator = propagator;
     }
 
     /**
@@ -170,6 +182,17 @@ public class FailurePublisher {
      * infrastructure failure: the caller leaves the consumer offset uncommitted.
      */
     private void send(String topic, String key, String value, Headers headers) {
+        // Trace context travels in Kafka headers, not the body. The current span
+        // is the consumer that is handling this event, so a retry and a later
+        // send stay on the publisher's trace. W3C calls that header traceparent.
+        Tracer currentTracer = tracer.getIfAvailable();
+        Propagator currentPropagator = propagator.getIfAvailable();
+        if (currentTracer != null && currentPropagator != null && currentTracer.currentSpan() != null) {
+            currentPropagator.inject(currentTracer.currentSpan().context(), headers, (carrier, header, headerValue) -> {
+                carrier.remove(header);
+                carrier.add(header, headerValue.getBytes(StandardCharsets.UTF_8));
+            });
+        }
         ProducerRecord<String, String> record = new ProducerRecord<>(topic, null, key, value, headers);
         try {
             SendResult<String, String> result = kafka.send(record).get(SEND_TIMEOUT_SECONDS, TimeUnit.SECONDS);

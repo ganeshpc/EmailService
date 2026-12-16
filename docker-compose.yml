@@ -91,11 +91,12 @@ services:
     ports:
       - "4566:4566"
     environment:
-      SERVICES: s3
+      SERVICES: s3,sns,sqs
     volumes:
       # Runs once LocalStack is ready and creates the attachments bucket.
       # The file has to be executable. The 30-day lifecycle rule is Terraform, not this hook.
       - ./scripts/create-bucket.sh:/etc/localstack/init/ready.d/create-bucket.sh:ro
+      - ./scripts/create-alerts.sh:/etc/localstack/init/ready.d/create-alerts.sh:ro
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4566/_localstack/health"]
       interval: 5s
@@ -124,6 +125,8 @@ services:
     image: prom/prometheus:v3.17.0-busybox
     ports:
       - "9090:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./docker/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     healthcheck:
@@ -140,6 +143,11 @@ services:
     environment:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./docker/grafana/dashboards:/etc/grafana/dashboards:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/api/health || curl -fsS http://127.0.0.1:3000/api/health >/dev/null"]
       interval: 5s

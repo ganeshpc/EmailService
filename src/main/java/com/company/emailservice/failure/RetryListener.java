@@ -1,5 +1,7 @@
 package com.company.emailservice.failure;
 
+import com.company.emailservice.observe.EventMdc;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import java.time.Clock;
 import java.time.Duration;
@@ -44,6 +46,7 @@ public class RetryListener {
     private final FailurePublisher publisher;
     private final KafkaListenerEndpointRegistry registry;
     private final Clock clock;
+    private final ObjectMapper objectMapper;
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(task -> {
         Thread thread = new Thread(task, "retry-resume");
         thread.setDaemon(true);
@@ -54,11 +57,17 @@ public class RetryListener {
      * @param publisher republishes to the main topic and waits for the broker ack
      * @param registry finds this listener's container so one partition can be paused
      * @param clock compared with the due-time header
+     * @param objectMapper reads ids for the log context; the body is not logged
      */
-    public RetryListener(FailurePublisher publisher, KafkaListenerEndpointRegistry registry, Clock clock) {
+    public RetryListener(
+            FailurePublisher publisher,
+            KafkaListenerEndpointRegistry registry,
+            Clock clock,
+            ObjectMapper objectMapper) {
         this.publisher = publisher;
         this.registry = registry;
         this.clock = clock;
+        this.objectMapper = objectMapper;
     }
 
     /**
@@ -93,15 +102,20 @@ public class RetryListener {
             ConsumerRecord<String, String> record,
             Acknowledgment acknowledgment,
             Consumer<?, ?> consumer) {
-        Instant due = dueAt(record);
-        long waitMs = Duration.between(clock.instant(), due).toMillis();
-        if (waitMs > 0) {
-            pauseUntilDue(record, consumer, waitMs);
-            return;
+        EventMdc.putFromPayload(objectMapper, record.key(), record.value());
+        try {
+            Instant due = dueAt(record);
+            long waitMs = Duration.between(clock.instant(), due).toMillis();
+            if (waitMs > 0) {
+                pauseUntilDue(record, consumer, waitMs);
+                return;
+            }
+            publisher.republishToMain(record.key(), record.value(), record.headers());
+            log.info("retried event is due and was republished to its main topic");
+            acknowledgment.acknowledge();
+        } finally {
+            EventMdc.clear();
         }
-        publisher.republishToMain(record.key(), record.value(), record.headers());
-        log.info("eventId={} retry due on {} republished to its main topic", record.key(), record.topic());
-        acknowledgment.acknowledge();
     }
 
     /**
