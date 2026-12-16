@@ -2,7 +2,7 @@
 
 Other services publish an email event to Kafka. This service validates it, sends it through the company mail server, and records whether the send worked. Publishers own consent and unsubscribes. This service does not look up users.
 
-This repository is slices 1 to 3 of the design in `docs/design.md`: full-content mail on the normal topic, with dedupe, retries, a dead letter topic, a per-instance rate limit and a circuit breaker that pauses the main listener. Template rendering, attachments, the status API, tracing and the high-priority consumer are not built yet. The project layout and the local stack already have a place for them.
+This repository is slices 1 to 4 of the design in `docs/design.md`: full-content mail on the normal topic, with dedupe, retries, a dead letter topic, a per-instance rate limit, a circuit breaker that pauses the main listener, and a status API. Template rendering, attachments, tracing and the high-priority consumer are not built yet. The project layout and the local stack already have a place for them.
 
 ## Architecture
 
@@ -129,7 +129,7 @@ The window is the last 10 calls (`sliding-window-size`). The breaker will not op
 
 A permit timeout and a call the breaker refuses (`CallNotPermittedException`) are not send failures. The offset is not committed.
 
-When the health endpoint arrives in slice 7, an open breaker must not mark it DOWN. ECS would replace the task during a mail outage, and the replacement would fail the same way. The process is up. An open breaker is an alert, not a failed health check.
+`/actuator/health` is the only actuator endpoint for now. An open breaker does not mark it DOWN. ECS would replace the task during a mail outage, and the replacement would fail the same way. The process is up. An open breaker is an alert, not a failed health check. Metrics arrive in slice 7.
 
 ### Watch the breaker locally
 
@@ -153,6 +153,65 @@ Start Mailpit. Within about 30 seconds the log shows the breaker leaving OPEN, t
 docker compose start mailpit
 curl -s localhost:8025/api/v1/messages
 ```
+
+## REST API
+
+Publishers poll for results. There is no callback. A bearer token is a string the caller puts in the `Authorization` header on every request (`Authorization: Bearer <token>`). It is not a password and there is no session cookie.
+
+The token is a JWT: three parts (header, claims, signature) separated by dots. The signature is how the service knows an issuer wrote the claims and that nobody edited them. This service is a resource server. It does not log the caller in. It checks the token and reads the caller's name from a claim.
+
+The company gateway checks the token once at the edge. This service checks it again. The gateway's check is not a promise that every request arrived through the gateway, and a token the identity provider minted for some other API is still a valid signature. The second check is what makes the token mean "this caller, for this API":
+
+- `iss` is who minted the token. Production must set `spring.security.oauth2.resourceserver.jwt.issuer-uri`. That is the environment variable `SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUER_URI`. It is required even when `jwk-set-uri` supplies the signing keys. A key set proves the signature. It does not prove the issuer named in the token. A token whose `iss` is missing or different is 401.
+- `aud` is which API the token was minted for. Production must set `email-service.security.audience` (environment variable `EMAIL_SERVICE_SECURITY_AUDIENCE`). There is no default. A token for another audience, or a token with no `aud`, is 401. Startup fails if an issuer or a JWK set is configured and the audience is missing.
+- Expiry and not-before are checked as well.
+
+```yaml
+spring.security.oauth2.resourceserver.jwt.issuer-uri: https://login.example.com/
+email-service.security.audience: email-service
+```
+
+`jwk-set-uri` is optional. When it is set, the keys come from that URL and `iss` is still checked against `issuer-uri`. When only `issuer-uri` is set, the service learns the key URL from the issuer's discovery document. That fetch happens on the first request, not at startup. An identity-provider blip during a deploy does not crash the process, so ECS does not restart the task in a loop. A request during the blip fails, and the next request tries discovery again.
+
+The default configuration has no issuer, no audience and no signing key. The process refuses to start, so an unsigned token cannot be accepted by accident. The `local` profile sets `email-service.security.dev-hmac-secret` and `email-service.security.audience` (`email-service`). `scripts/mint-token` signs with that key and that audience. `--audience other-api` mints a token this service rejects. Do not deploy the key. Dev tokens are not issuer-checked: there is no identity provider on a laptop, and the shared secret is the trust. Audience is still required, so local behaves like production on that check.
+
+The claim that names the calling service is `email-service.security.service-name-claim` (default `service_name`). A token without it is 401: the signature may be valid, but the service still does not know who is calling.
+
+| Method and path | Who | Success | Errors |
+| --- | --- | --- | --- |
+| `GET /emails/{eventId}/status` | The event's source service | 200, one status row | 401 bad token, 404 unknown or not yours, 429 |
+| `GET /emails/failures?from=&to=&status=&page=&size=` | The caller, for its own rows only | 200, one page | 400 bad query, 401, 429 |
+| `GET /actuator/health` | Anyone, no token | 200 `{"status":"UP"}` | |
+
+A non-owner and an unknown event id both get 404 with the same problem body (`No status for that event.`). The response does not say whether some other service has that id.
+
+Status values in the JSON are `PENDING`, `SENT` and `FAILED`. `updatedAt` is when the status last changed. `createdAt` is when the row was claimed. `failureReason` is null unless the row is `FAILED`. `SENT` means the mail server accepted the message, not that the inbox has it.
+
+`from` and `to` are required ISO-8601 instants, inclusive. `to - from` may be at most 7 days (`email-service.api.max-range`). Omit `status` and the filter is `FAILED`. `PENDING` and `SENT` are allowed, so a publisher can look for stuck sends. `page` starts at 0. `size` defaults to 50 and must be from 1 to 100. Rows are newest `updatedAt` first, then `event_id`, so a tie does not jump between pages. The page has no total count. A full page means ask for the next one. The query is this caller's `source_service` plus the `updated_at` range, which is the `(source_service, updated_at)` index.
+
+Errors are RFC 7807 problem documents (`application/problem+json`): 400 bad parameters, 401 missing or invalid token, 404 as above, 429 when the caller is over its poll limit. 429 includes `Retry-After` (the limit's refresh period, default 1 second).
+
+Each calling service gets 10 polls per second (`email-service.api.permits-per-period` per `limit-refresh`). Unused permits are not saved. Another service has its own bucket. Poll with backoff. On 429, wait at least `Retry-After` and slow down. Do not tight-loop.
+
+Rows last 30 days (`email-service.retention.period`), measured from `updated_at`. A job runs every hour on every instance. One instance takes a Postgres advisory lock and deletes; the others skip that run. Deletes are 1000 rows at a time (`batch-size`), each statement its own commit, so a purge does not hold row locks across the whole table. Young `PENDING` rows stay, including one created weeks ago and updated by a retry yesterday. `PENDING` rows whose last update is older than 30 days are deleted along with old `SENT` and `FAILED` rows. A send still pending after the retention window is abandoned, and keeping it would grow the table without a bound. During those 30 days, `status=PENDING` finds stuck events.
+
+Mint a token and call the API (the app listens on port 8080):
+
+```bash
+TOKEN=$(scripts/mint-token order-service)
+# scripts/mint-token order-service --audience other-api   # 401: wrong aud
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  http://localhost:8080/emails/sample-full-content-1/status
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:8080/emails/failures?from=2026-12-16T00:00:00Z&to=2026-12-18T00:00:00Z"
+curl -sS -H "Authorization: Bearer $(scripts/mint-token billing-service)" \
+  http://localhost:8080/emails/sample-full-content-1/status
+curl -sS -o /dev/null -w '%{http_code}\n' \
+  http://localhost:8080/emails/sample-full-content-1/status
+curl -sS http://localhost:8080/actuator/health
+```
+
+Adjust `from` and `to` so they cover today and stay within 7 days. The billing-service call is 404. The call with no token is 401.
 
 ## Local setup
 
@@ -201,6 +260,7 @@ docker compose down -v
 
 | Service | Address | What it is for |
 | --- | --- | --- |
+| App | http://localhost:8080 | status API and `/actuator/health`, once the process is running |
 | Kafka | `localhost:9092` | The app and `scripts/publish` |
 | Postgres | `localhost:5432` | database `emailservice`, user and password `emailservice` |
 | Mailpit | SMTP `localhost:1025`, web http://localhost:8025 | the local mail server |
@@ -225,10 +285,11 @@ Tests start their own Kafka and Postgres with Testcontainers. Delivery tests use
 
 ```
 src/main/java/com/company/emailservice/
-  config/          typed settings, Kafka commits, SMTP pool, capacity split
+  config/          typed settings, Kafka commits, SMTP pool, capacity split, JWT
+  api/             status polling API and per-service poll limit
   event/           schema validation, code rules, HTML sanitizing
   failure/         classification, retry topics, dead letter topic
-  status/          send_status row and the dedupe insert
+  status/          send_status row, dedupe insert, 30 day expiry
   send/            SMTP, rate limiter, bulkhead, circuit breaker
   consumer/        normal-topic listener and the per-event flow
 src/main/resources/schemas/email-event.schema.json
@@ -237,6 +298,7 @@ src/test/java/                     Testcontainers and GreenMail
 docker-compose.yml                 Kafka, Postgres, Mailpit, LocalStack, Jaeger, Prometheus, Grafana
 scripts/publish                    send one event file
 scripts/read-topic                 print a topic, including headers
+scripts/mint-token                 print a one-hour dev JWT for the local API
 scripts/create-topics.sh           the six topics, used by compose
 samples/                           a valid full-content event and an invalid one
 ```

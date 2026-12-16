@@ -32,6 +32,28 @@ spring:
     password: ${DB_PASSWORD:emailservice}
   flyway:
     enabled: true
+  mvc:
+    problemdetails:
+      enabled: true
+
+server:
+  error:
+    include-message: never
+    include-stacktrace: never
+    include-binding-errors: never
+
+# Health only. Metrics, info and the other actuator endpoints stay off until slice 7.
+# An open circuit breaker is not a health check; nothing here wires one in.
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: false
 
 email-service:
   # One prefix. Listeners append -normal, -retry and (slice 8) -high.
@@ -88,3 +110,26 @@ email-service:
     minimum-number-of-calls: 3
     open-wait: 30s
     half-open-calls: 1
+  security:
+    # Claim that names the calling service. A token without it is rejected (401).
+    service-name-claim: service_name
+    # No dev-hmac-secret and no audience in this file. Production sets
+    # spring.security.oauth2.resourceserver.jwt.issuer-uri
+    # (SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUER_URI) and
+    # email-service.security.audience. jwk-set-uri is optional and still
+    # requires that issuer. With neither an issuer nor a dev key, startup fails.
+  api:
+    # 10 polls per second per calling service. Unused permits are not saved.
+    permits-per-period: 10
+    limit-refresh: 1s
+    default-page-size: 50
+    max-page-size: 100
+    # Longest from/to window on GET /emails/failures.
+    max-range: 7d
+  retention:
+    # Rows whose updated_at is older than this are deleted, including old PENDING.
+    period: 30d
+    # Rows per delete statement. Unit: rows.
+    batch-size: 1000
+    # How often the expiry job runs, and how long it waits before the first run.
+    run-delay: 1h

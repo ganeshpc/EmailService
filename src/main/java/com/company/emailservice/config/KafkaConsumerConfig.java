@@ -5,6 +5,7 @@ import java.util.HashMap;
 import java.util.Map;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.common.serialization.StringDeserializer;
+import org.springframework.boot.autoconfigure.kafka.KafkaProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
@@ -38,11 +39,14 @@ public class KafkaConsumerConfig {
      * @param consumerFactory Spring Boot's factory, already wired to the bootstrap
      *     servers and the string deserializers
      * @param protection normal-topic thread count
+     * @param kafkaProperties carries {@code spring.kafka.listener.auto-startup}
      * @return the listener factory for {@code email.events.normal}
      */
     @Bean
     public ConcurrentKafkaListenerContainerFactory<String, String> kafkaListenerContainerFactory(
-            ConsumerFactory<String, String> consumerFactory, ProtectionSettings protection) {
+            ConsumerFactory<String, String> consumerFactory,
+            ProtectionSettings protection,
+            KafkaProperties kafkaProperties) {
         if (protection.getListenerConcurrency() < 1) {
             throw new IllegalStateException("email-service.protection.listener-concurrency must be at least 1");
         }
@@ -50,6 +54,8 @@ public class KafkaConsumerConfig {
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(consumerFactory);
         factory.setConcurrency(protection.getListenerConcurrency());
+        // The factory we build does not inherit Boot's listener settings on its own.
+        factory.setAutoStartup(kafkaProperties.getListener().isAutoStartup());
         manualCommits(factory);
         return factory;
     }
@@ -59,11 +65,12 @@ public class KafkaConsumerConfig {
      * listener never holds a second record while the first is paused for its delay.
      *
      * @param consumerFactory the shared factory; its settings are copied, not changed
+     * @param kafkaProperties carries {@code spring.kafka.listener.auto-startup}
      * @return the listener factory named {@code retryKafkaListenerContainerFactory}
      */
     @Bean
     public ConcurrentKafkaListenerContainerFactory<String, String> retryKafkaListenerContainerFactory(
-            ConsumerFactory<String, String> consumerFactory) {
+            ConsumerFactory<String, String> consumerFactory, KafkaProperties kafkaProperties) {
         Map<String, Object> props = new HashMap<>(consumerFactory.getConfigurationProperties());
         props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, 1);
         props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
@@ -72,6 +79,7 @@ public class KafkaConsumerConfig {
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(new DefaultKafkaConsumerFactory<>(props));
         factory.setConcurrency(1);
+        factory.setAutoStartup(kafkaProperties.getListener().isAutoStartup());
         manualCommits(factory);
         return factory;
     }

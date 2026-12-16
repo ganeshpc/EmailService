@@ -38,10 +38,10 @@ import org.springframework.stereotype.Component;
  * and the listener resumes. Failure opens it again and the listener stays paused.
  * The retry listener is not paused. It only republishes.
  *
- * <p>An open breaker must not make the health endpoint DOWN when Actuator arrives
- * in slice 7. ECS would replace the task during a mail outage, and the new task
- * would open its own breaker. The process is alive. The breaker state is an alert,
- * not liveness.
+ * <p>An open breaker must not make {@code /actuator/health} DOWN. ECS would replace
+ * the task during a mail outage, and the new task would open its own breaker.
+ * The process is alive. The breaker state is an alert, not liveness. There is no
+ * health indicator for the breaker.
  *
  * <p>Slice 8 will give {@code high} first claim on permits. {@link #ensureCapacity}
  * already takes the priority so that call site does not have to change shape.

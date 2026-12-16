@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+# Prints a short-lived dev JWT for the local status API.
+#
+# The signature is HMAC-SHA256. The key is the dev-hmac-secret in
+# src/main/resources/application-local.yml. Those two strings must stay identical.
+# The aud claim defaults to email-service, the same value as
+# email-service.security.audience in that file. This key is not in the default
+# configuration, and it must not be deployed.
+#
+# Usage, from the repo root or anywhere:
+#   scripts/mint-token order-service
+#   scripts/mint-token order-service --audience other-api
+#
+# Requires Python 3. Prints the token on stdout. It expires in one hour.
+
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import time
+
+SECRET = b"local-dev-hmac-key-do-not-use-in-prod!!"
+DEFAULT_AUDIENCE = "email-service"
+
+
+def b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Print a dev JWT for the local status API.")
+    parser.add_argument("service", help="value of the service_name claim")
+    parser.add_argument(
+        "--audience",
+        default=DEFAULT_AUDIENCE,
+        help="aud claim (default: %(default)s, matching the local profile)",
+    )
+    args = parser.parse_args()
+    if not args.service.strip() or not args.audience.strip():
+        parser.error("service and audience must be non-blank")
+    now = int(time.time())
+    header = b64(b'{"alg":"HS256","typ":"JWT"}')
+    payload = b64(json.dumps(
+        {
+            "service_name": args.service,
+            "aud": args.audience,
+            "iat": now,
+            "exp": now + 3600,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8"))
+    signature = b64(hmac.new(SECRET, f"{header}.{payload}".encode("ascii"), hashlib.sha256).digest())
+    print(f"{header}.{payload}.{signature}")
+
+
+if __name__ == "__main__":
+    main()

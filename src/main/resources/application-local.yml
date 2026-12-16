@@ -14,3 +14,9 @@ email-service:
     port: 1025
     transport: SMTP
     from-address: notification@companyname.com
+  security:
+    # Dev only. scripts/mint-token signs with this same string. Never deploy it.
+    # 32 bytes or more, so HS256 accepts it. Production uses an issuer, not this key.
+    dev-hmac-secret: "local-dev-hmac-key-do-not-use-in-prod!!"
+    # aud claim scripts/mint-token puts on a dev token. Same check production uses.
+    audience: email-service

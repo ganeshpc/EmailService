@@ -1,5 +1,14 @@
 package com.company.emailservice.status;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -18,6 +27,10 @@ import org.springframework.stereotype.Repository;
  * cannot commit together. If the process dies after SMTP has accepted the message
  * and before {@link #markSent} runs, the row stays PENDING. The next delivery takes
  * {@link Claim#RESUME} and sends again. A recorded SENT or FAILED is never sent again.
+ *
+ * <p>The polling API reads through {@link #findVisible} and {@link #list}. Both
+ * are scoped to one source service. The list query filters {@code source_service}
+ * then {@code updated_at}, which matches {@code send_status_source_service_updated_at_idx}.
  */
 @Repository
 public class SendStatusRepository {
@@ -113,5 +126,108 @@ public class SendStatusRepository {
             log.warn("eventId={} was not PENDING when marking FAILED", eventId);
             throw new IllegalStateException("event " + eventId + " was not PENDING when marking FAILED");
         }
+    }
+
+    /**
+     * The row only when this service owns it. One query, so a miss does not say
+     * whether the id exists under another service.
+     *
+     * @param eventId event id
+     * @param sourceService calling service
+     * @return the row, or empty
+     */
+    public Optional<StatusView> findVisible(String eventId, String sourceService) {
+        List<StatusView> rows = jdbc.query(
+                """
+                SELECT event_id, source_service, correlation_id, status, failure_reason, created_at, updated_at
+                FROM send_status
+                WHERE event_id = ? AND source_service = ?
+                """,
+                this::map,
+                eventId,
+                sourceService);
+        return rows.stream().findFirst();
+    }
+
+    /**
+     * One page of this service's rows in the window, newest first.
+     *
+     * <p>The {@code WHERE} clause is equality on {@code source_service} and a range
+     * on {@code updated_at}, then {@code status}. That is the order of
+     * {@code send_status_source_service_updated_at_idx}, so the planner can walk
+     * that index backward. {@code event_id} is the tie break: two rows with the
+     * same timestamp stay in the same order on every page.
+     *
+     * @param sourceService calling service
+     * @param from window start, inclusive
+     * @param to window end, inclusive
+     * @param status {@code PENDING}, {@code SENT} or {@code FAILED}
+     * @param limit page size
+     * @param offset rows to skip
+     * @return the page, possibly empty
+     */
+    public List<StatusView> list(
+            String sourceService, Instant from, Instant to, String status, int limit, int offset) {
+        return jdbc.query(
+                """
+                SELECT event_id, source_service, correlation_id, status, failure_reason, created_at, updated_at
+                FROM send_status
+                WHERE source_service = ?
+                  AND updated_at >= ?
+                  AND updated_at <= ?
+                  AND status = ?
+                ORDER BY updated_at DESC, event_id DESC
+                LIMIT ? OFFSET ?
+                """,
+                this::map,
+                sourceService,
+                at(from),
+                at(to),
+                status,
+                limit,
+                offset);
+    }
+
+    /**
+     * Deletes up to {@code limit} rows whose {@code updated_at} is strictly before
+     * {@code cutoff}. Uses the caller's connection so the expiry job can run the
+     * delete on the same session that holds the advisory lock.
+     *
+     * @param connection session to delete on
+     * @param cutoff rows older than this are eligible
+     * @param limit maximum rows in this statement
+     * @return how many rows the statement removed
+     * @throws SQLException when the delete fails
+     */
+    public int deleteOlderThan(Connection connection, Instant cutoff, int limit) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                """
+                DELETE FROM send_status
+                WHERE event_id IN (
+                    SELECT event_id FROM send_status
+                    WHERE updated_at < ?
+                    ORDER BY updated_at, event_id
+                    LIMIT ?
+                )
+                """)) {
+            statement.setObject(1, at(cutoff));
+            statement.setInt(2, limit);
+            return statement.executeUpdate();
+        }
+    }
+
+    private StatusView map(ResultSet rs, int row) throws SQLException {
+        return new StatusView(
+                rs.getString("event_id"),
+                rs.getString("source_service"),
+                rs.getString("correlation_id"),
+                rs.getString("status"),
+                rs.getString("failure_reason"),
+                rs.getObject("created_at", OffsetDateTime.class).toInstant(),
+                rs.getObject("updated_at", OffsetDateTime.class).toInstant());
+    }
+
+    private static OffsetDateTime at(Instant instant) {
+        return OffsetDateTime.ofInstant(instant, ZoneOffset.UTC);
     }
 }

@@ -1,26 +1,33 @@
 package com.company.emailservice;
 
+import com.company.emailservice.config.ApiSettings;
 import com.company.emailservice.config.CapacitySettings;
 import com.company.emailservice.config.EmailServiceProperties;
 import com.company.emailservice.config.ProtectionSettings;
+import com.company.emailservice.config.RetentionSettings;
 import com.company.emailservice.config.RetrySettings;
+import com.company.emailservice.config.SecuritySettings;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 
 /**
  * Starts the email service.
  *
- * <p>There is no HTTP server in this slice. The process stays up because the Kafka
- * listener threads are not daemon threads: they keep reading {@code email.events.normal}
- * until the process is stopped. Later slices add a status API on top of the same process.
+ * <p>Kafka listeners keep the process reading {@code email.events.normal}. The
+ * same process serves the status API. Callers authenticate with a bearer token,
+ * not a local user account, so the generated-password user auto-config is off.
  */
-@SpringBootApplication
+@SpringBootApplication(exclude = UserDetailsServiceAutoConfiguration.class)
 @EnableConfigurationProperties({
     EmailServiceProperties.class,
     RetrySettings.class,
     CapacitySettings.class,
-    ProtectionSettings.class
+    ProtectionSettings.class,
+    SecuritySettings.class,
+    ApiSettings.class,
+    RetentionSettings.class
 })
 public class EmailServiceApplication {
 
