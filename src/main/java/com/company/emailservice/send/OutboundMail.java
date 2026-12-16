@@ -13,8 +13,8 @@ public interface OutboundMail {
     /**
      * Takes a rate-limiter permit and refuses the call when the circuit breaker is
      * open. Called before the status row is inserted, so a refusal does not write
-     * a row. Slice 8 will pass priority here so high mail can take permits first;
-     * this slice only sends normal traffic and the argument is recorded for that seam.
+     * a row and the offset stays put. {@code high} is served ahead of {@code normal}
+     * when both are waiting. The permit budget is still the one instance rate.
      *
      * @param priority {@code normal} or {@code high}
      */

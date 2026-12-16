@@ -78,9 +78,8 @@ public class EmailEventParser {
 
     /**
      * Parses one message from a known topic. The priority field has to match that
-     * topic: {@code high} is legal only on the high-priority topic, which slice 8
-     * will consume. This slice's retry path calls the processor with that topic
-     * name when a test or a later listener hands it a high-priority event.
+     * topic: {@code high} is legal only on the high-priority topic. The high
+     * listener and the retry path both call the processor with that topic name.
      *
      * @param key the Kafka message key; the contract says this is the event id
      * @param payload the JSON value; may be null or garbage
@@ -191,8 +190,8 @@ public class EmailEventParser {
 
         // Priority has to match the topic. A missing priority means normal, so it
         // belongs on the normal topic. High on the normal topic would jump the queue
-        // the high topic exists to protect. The high topic is consumed in a later slice;
-        // a retry of a high event is routed back there by the retry listener.
+        // the high topic exists to protect. A retry of a high event is routed back
+        // to the high topic, which has its own consumer.
         String priority = node.hasNonNull("priority") ? node.get("priority").asText() : "normal";
         String expected = properties.topics.high.equals(sourceTopic) ? "high" : "normal";
         if (!expected.equals(priority)) {

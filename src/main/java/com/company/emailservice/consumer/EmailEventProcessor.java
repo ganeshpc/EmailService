@@ -19,6 +19,7 @@ import com.company.emailservice.observe.EventMdc;
 import com.company.emailservice.observe.EventSignals;
 import com.company.emailservice.send.OutboundMail;
 import com.company.emailservice.send.SendPermitUnavailableException;
+import com.company.emailservice.send.ServiceFairness;
 import io.micrometer.observation.Observation;
 import io.micrometer.observation.ObservationRegistry;
 import io.github.resilience4j.bulkhead.BulkheadFullException;
@@ -76,6 +77,7 @@ public class EmailEventProcessor {
     private final TemplateRenderer templates;
     private final AttachmentStore attachments;
     private final OutboundMail sender;
+    private final ServiceFairness fairness;
     private final FailureClassifier classifier;
     private final FailurePublisher publisher;
     private final RetrySchedule schedule;
@@ -91,6 +93,7 @@ public class EmailEventProcessor {
      * @param templates renders a template version after the claim; not used for full content
      * @param attachments S3 claim-check download; no-op when the event has none
      * @param sender rate limit, breaker and pooled SMTP send
+     * @param fairness per-service share; over the share the event is deferred, not failed
      * @param classifier temporary, permanent, or unknown
      * @param publisher retry and dead-letter publishes
      * @param schedule which retry topic comes next
@@ -106,6 +109,7 @@ public class EmailEventProcessor {
             TemplateRenderer templates,
             AttachmentStore attachments,
             OutboundMail sender,
+            ServiceFairness fairness,
             FailureClassifier classifier,
             FailurePublisher publisher,
             RetrySchedule schedule,
@@ -119,6 +123,7 @@ public class EmailEventProcessor {
         this.templates = templates;
         this.attachments = attachments;
         this.sender = sender;
+        this.fairness = fairness;
         this.classifier = classifier;
         this.publisher = publisher;
         this.schedule = schedule;
@@ -194,14 +199,26 @@ public class EmailEventProcessor {
 
         // Permit and open-breaker checks happen before the row is inserted. A refusal
         // is not a send, so there is no status change and the offset stays put.
+        // A fairness deferral is different: the row is written PENDING first, then
+        // the event is parked on the 30-second topic. No permit is taken, so a
+        // flood of deferred events does not spend the rate the other service needs.
+        boolean reserved = false;
         if (incoming.sendable()) {
             signals.validated();
+            EmailContent content = incoming.content();
+            if (!fairness.tryReserve(content.sourceService(), content.priority())) {
+                defer(key, payload, sourceTopic, headers, acknowledgment, incoming);
+                return;
+            }
+            reserved = true;
             try {
-                sender.ensureCapacity(incoming.content().priority());
+                sender.ensureCapacity(content.priority());
             } catch (CallNotPermittedException ex) {
+                fairness.release();
                 signals.refusedByBreaker();
                 throw ex;
             } catch (SendPermitUnavailableException | BulkheadFullException ex) {
+                fairness.release();
                 signals.noPermit();
                 throw ex;
             }
@@ -209,6 +226,9 @@ public class EmailEventProcessor {
 
         Claim claim = statuses.claim(incoming.storageId(), incoming.sourceService(), incoming.correlationId());
         if (claim == Claim.TERMINAL) {
+            if (reserved) {
+                fairness.release();
+            }
             acknowledgment.acknowledge();
             return;
         }
@@ -249,21 +269,52 @@ public class EmailEventProcessor {
             files = Observation.createNotStarted("email.s3", observations)
                     .observe(() -> attachments.fetch(current.attachments(), current.sourceService()));
             sender.send(content, safeHtml, files);
+            // The SMTP call was accepted. Keep the share count even if the status
+            // update below throws; a redelivery may send again, which is the
+            // existing at-least-once gap.
+            fairness.keep();
         } catch (CallNotPermittedException ex) {
+            fairness.release();
             signals.refusedByBreaker();
             throw ex;
         } catch (SendPermitUnavailableException | BulkheadFullException ex) {
             // The row, if the claim inserted one, stays PENDING. Do not retry or dead-letter.
+            fairness.release();
             signals.noPermit();
             throw ex;
         } catch (RuntimeException ex) {
+            fairness.release();
             onSendFailure(key, payload, headers, sourceTopic, content, ex, acknowledgment);
             return;
         } finally {
             attachments.delete(files);
         }
         statuses.markSent(content.eventId());
-        signals.sent(content.sourceService());
+        signals.sent(content.sourceService(), content.priority());
+        acknowledgment.acknowledge();
+    }
+
+    /**
+     * Parks an over-share event on the 30-second retry topic. The listener thread
+     * returns immediately, so the next event on this partition — another service's
+     * mail — is not stuck behind a sleep. The row is PENDING. No failure counter
+     * moves and the retry attempt does not increase.
+     */
+    private void defer(
+            String key,
+            String payload,
+            String sourceTopic,
+            Headers headers,
+            Acknowledgment acknowledgment,
+            IncomingEmail incoming) {
+        Claim claim = statuses.claim(incoming.storageId(), incoming.sourceService(), incoming.correlationId());
+        if (claim == Claim.TERMINAL) {
+            acknowledgment.acknowledge();
+            return;
+        }
+        String retryTopic = properties.getTopics().getRetry30s();
+        publisher.publishDeferral(key, payload, retryTopic, sourceTopic, headers);
+        signals.deferred(retryTopic);
         acknowledgment.acknowledge();
     }
 

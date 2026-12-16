@@ -67,7 +67,8 @@ class SmtpLatencyExportTest {
             assertThat(buckets).isNotEmpty();
             assertThat(buckets).allSatisfy(line -> assertThat(line)
                     .contains("sourceService=\"order-service\"")
-                    .contains("outcome=\"success\""));
+                    .contains("outcome=\"success\"")
+                    .contains("priority=\"normal\""));
             assertThat(scrape).doesNotContain("email_smtp_seconds_bucket{error=");
             assertThat(scrape).doesNotContain("smtp_call");
             assertThat(logs.list).noneMatch(event -> event.getFormattedMessage().contains("already registered"));

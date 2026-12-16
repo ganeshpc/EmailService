@@ -2,13 +2,13 @@
 
 Other services publish an email event to Kafka. This service validates it, sends it through the company mail server, and records whether the send worked. Publishers own consent and unsubscribes. This service does not look up users.
 
-This repository is slices 1 to 7 of the design in `docs/design.md`: full-content and template mail on the normal topic, with dedupe, retries, a dead letter topic, a per-instance rate limit, a circuit breaker that pauses the main listener, a status API, S3 attachments, a template registry, and observability (structured logs, metrics, alerts, tracing). The high-priority consumer is not built yet.
+This repository is slices 1 to 8 of the design in `docs/design.md`: full-content and template mail, a high-priority topic with its own consumers, dedupe, retries, a dead letter topic, a per-instance rate limit that serves high mail first, per-service fairness, a circuit breaker that pauses both main listeners, a status API, S3 attachments, a template registry, and observability (structured logs, metrics, alerts, tracing).
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  publisher[Publishing service] -->|email.events.normal| kafka[Kafka]
+  publisher[Publishing service] -->|email.events.normal or email.events.high| kafka[Kafka]
   publisher -->|upload under sourceService/| s3[S3]
   kafka --> consumer[Consumer]
   consumer --> validate[Validate and sanitize]
@@ -262,13 +262,62 @@ The mail server allows 50 emails per second and 20 SMTP connections, for the who
 
 There is no shared Redis limiter. If an instance dies, its slice sits unused until the instance count in configuration changes. Set `email-service.capacity.rate-per-second` or `email-service.capacity.connections` to override one number. Startup logs both the derived slice and the effective one.
 
-The normal listener and the retry listener use different consumer groups, `{prefix}-normal` and `{prefix}-retry`. The prefix (`email-service.consumer-group-prefix`, default `email-service`) is the only group setting. Slice 8 adds `{prefix}-high`. Sharing one group made either container's start rebalance the other.
+The normal, high and retry listeners use different consumer groups, `{prefix}-normal`, `{prefix}-high` and `{prefix}-retry`. The prefix (`email-service.consumer-group-prefix`, default `email-service`) is the only group setting. Sharing one group made either container's start rebalance the other.
 
 ### Rate limiter
 
-Just before SMTP, the send takes one permit. Resilience4j refills a fixed count at the start of each second and does not save unused permits. A classic token bucket would add permits steadily and allow a saved burst. This is that idea with a stricter refill: at most `rate` sends begin in any one second. A caller waits up to `email-service.protection.permit-timeout` (default 1 second). If no permit arrives, the event is left uncommitted. That is not a send failure, so it does not go to a retry topic or the dead letter topic, and no status row is written. Kafka delivers it again. Slice 8 will let high priority take permits first. The call already passes the priority.
+Just before SMTP, the send takes one permit. Resilience4j refills a fixed count at the start of each second and does not save unused permits. A classic token bucket would add permits steadily and allow a saved burst. This is that idea with a stricter refill: at most `rate` sends begin in any one second. A caller waits up to `email-service.protection.permit-timeout` (default 1 second). If no permit arrives, the event is left uncommitted. That is not a send failure, so it does not go to a retry topic or the dead letter topic, and no status row is written. Kafka delivers it again. High priority takes the next permit ahead of normal when both are waiting. See [Priority](#priority).
 
-A bulkhead caps concurrent SMTP calls at the pool size, and the Simple Java Mail pool uses that same number. Listener concurrency (`email-service.protection.listener-concurrency`, default 1) is how many threads read `email.events.normal`. Keep it at or below that topic's partition count (12 in the local stack). Extra threads still share the one pool.
+A bulkhead caps concurrent SMTP calls at the pool size, for both priorities together, and the Simple Java Mail pool uses that same number. Listener concurrency (`email-service.protection.listener-concurrency`, default 1) is how many threads read `email.events.normal`. `email-service.protection.high-listener-concurrency` (default 1) is the same for `email.events.high`. Keep each at or below that topic's partition count (12 normal and 3 high in the local stack). Extra threads still share the one pool.
+
+## Priority
+
+High priority is for time-sensitive mail such as one-time passwords and password resets. Kafka reads a partition in order, so high and normal cannot share a topic: a high event would sit behind bulk mail. Publishers write high mail to `email.events.high` with `"priority": "high"`. A missing priority means normal, and the field has to match the topic. High on the normal topic is a permanent failure. Normal on the high topic is the same.
+
+Who may publish there is a Kafka ACL, not a check in this service. The platform grants `WRITE` on `email.events.high` only to the services that send that mail (for example the auth service). Other publishers get `WRITE` on `email.events.normal` only. This service's consumer-group prefix needs `READ` on both topics, the three retry topics, and `WRITE` on the retry topics and the dead letter topic. A publisher that does not have the high-topic ACL cannot exceed its level, whatever it puts in the JSON.
+
+The high listener uses group `{prefix}-high` and its own thread count. It runs the same processor as the normal listener. A retried high event is published back to `email.events.high`, not the normal topic, so it does not wait behind bulk mail. The circuit breaker pauses and resumes both listeners together. The retry listener stays up; it only republishes.
+
+### Permit gate
+
+There is still one rate limiter per instance. Listener threads do not call it. They wait on a gate. One dispatcher thread is the only caller of the limiter. When a permit arrives, it goes to the high event that has been waiting longest. If no high event is waiting, it goes to the oldest normal event. So:
+
+- While high events are waiting, a normal event does not take a permit ahead of them.
+- When high is idle, normal uses the full instance rate. High does not reserve permits it is not waiting for.
+- A trickle of high mail below the rate takes one permit per waiting event. Normal takes the rest, so it is not stopped.
+
+The total cannot exceed the instance rate, because the limiter is unchanged. The bulkhead and the SMTP pool are also shared.
+
+The permit timeout is unchanged. A thread that waits longer than `email-service.protection.permit-timeout` leaves the queue. The processor writes no status row and does not commit the offset. Kafka delivers the event again. That is a delay, not a failure, not a retry, and not a deferral.
+
+```bash
+scripts/publish samples/high-otp.json email.events.high
+```
+
+## Per-service fairness
+
+The service counts accepted sends per `sourceService` on this instance, in a window (`email-service.fairness.window`, default 1 minute). The same count is the `email.service.sends` counter; `increase(...[1m])` is the per-minute view. The cap on the metric tag is the same 50-name cap as the other publisher tags.
+
+Capacity for the window is this instance's emails per second times the window length. At the default 12 per second and one minute, that is 720. A service that is the only sender in the window may use all of it, so one publisher under normal load is not slowed. When a second service has also sent in that window, each service may use its share of the capacity. The default share is `email-service.fairness.default-share` (0.5). A map overrides it per service:
+
+```yaml
+email-service:
+  fairness:
+    default-share: 0.5
+    window: 1m
+    shares:
+      billing-service: 0.8
+```
+
+`1.0` turns deferral off. A share has to be in `(0, 1]`.
+
+Over the share, the event is deferred, not dropped and not failed. The processor writes the PENDING row (or leaves the existing one), publishes the original JSON to `email.retry.30s` with header `email-deferral: fairness`, and commits the offset. It does not take a rate-limiter permit, so a flood of deferred events does not spend the rate another service needs. It does not increment `email-attempt`, does not touch the failure counters, and logs `deferred` rather than `retried` or `failed`. The retry listener waits out the 30-second delay and puts the event back on its main topic. If the service is still over its share, it is deferred again. When the window rolls, or the other traffic stops, the event is sent. The row stays PENDING until that send.
+
+The listener does not sleep, so the next event on the same partition — another service's mail — is handled immediately.
+
+High priority is not deferred, and it does not count as the "second service" that turns the cap on. An OTP must not wait 30 seconds, and one password reset must not cut a bulk sender in half. A high publisher that floods still has first claim on permits. If that is wrong, remove its `WRITE` ACL on the high topic.
+
+Deferral only slows a publisher. The design's durable fix for a service that should send more than its share, for a long time, is to move it off the shared topic. Give it a topic only it can write (ACL), a consumer group of its own, and a rate slice of its own. Raising the normal topic's partition count does not isolate it: the message key is the event id, so one service's mail already spreads across every partition. This service does not create per-publisher topics. `fairness.shares` is the temporary valve while that topic is being added.
 
 ### Circuit breaker
 
@@ -281,7 +330,7 @@ stateDiagram-v2
   HalfOpen --> Open: the test email fails
 ```
 
-Closed is normal sending. The breaker counts only failures that point at the server: connection errors, timeouts, and generic 4xx or 5xx. A rejected recipient, a bad event, and a template error do not count. Open means calls are refused before SMTP, and the main listener is paused so events wait in `email.events.normal`. The retry listener keeps running. Half-open lets one test email through (default every 30 seconds, `open-wait`). Success closes the breaker and the listener resumes. Failure opens it again.
+Closed is normal sending. The breaker counts only failures that point at the server: connection errors, timeouts, and generic 4xx or 5xx. A rejected recipient, a bad event, and a template error do not count. Open means calls are refused before SMTP, and the normal and high listeners are paused so events wait on their topics. The retry listener keeps running. Half-open lets one test email through (default every 30 seconds, `open-wait`). Success closes the breaker and both listeners resume. Failure opens it again.
 
 The window is the last 10 calls (`sliding-window-size`). The breaker will not open before 3 calls (`minimum-number-of-calls`). Three systemic failures in a row are a 100 percent failure rate, which is above the 50 percent threshold, so the breaker opens on the third. Those three were real attempts: a generic 5xx is dead-lettered, a connection error goes to a retry topic. Replay the dead-lettered ones from `email.dlt` after the server recovers. A 5xx that hits every email is treated as the server being down, so it does open the breaker. The same 5xx aimed at one rejected recipient does not.
 
@@ -298,7 +347,7 @@ docker compose stop mailpit
 scripts/publish samples/full-content-valid.json
 ```
 
-Use a new event id for each publish. The log shows `circuit breaker CLOSED_TO_OPEN` and `pausing the main listener`. Lag on the normal group is the events still waiting:
+Use a new event id for each publish. The log shows `circuit breaker CLOSED_TO_OPEN` and `pausing the normal and high listeners`. Lag on the normal group is the events still waiting:
 
 ```bash
 docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
@@ -335,7 +384,7 @@ MDC (mapped diagnostic context) is a small map stored on the thread. Every log l
 
 The map is cleared when handling finishes, including when the method throws and when a retry is republished. The next event on the same thread does not keep the previous ids.
 
-Each state is one line, and the message is the state name: `received`, `validated`, `rendered`, `sent`, `failed`, `retried`, `dead lettered`, `refused-by-breaker`, `no-permit`. A failure also has `reason`, `smtpReply` (the code, or `-`), and `bucket` (`TEMPORARY`, `PERMANENT`, or `UNKNOWN`). A retry also has `attempt` and `nextTopic`.
+Each state is one line, and the message is the state name: `received`, `validated`, `rendered`, `sent`, `failed`, `retried`, `deferred`, `dead lettered`, `refused-by-breaker`, `no-permit`. A failure also has `reason`, `smtpReply` (the code, or `-`), and `bucket` (`TEMPORARY`, `PERMANENT`, or `UNKNOWN`). A retry also has `attempt` and `nextTopic`. A deferral has `nextTopic` and is not a failure.
 
 Recipient addresses are masked (`g***@example.com`), including addresses that appear inside a failure reason. The body, the rendered output, the template data, and attachment bytes are not logged.
 
@@ -345,13 +394,14 @@ Micrometer meters, scraped by Prometheus. Where a meter is tagged `sourceService
 
 | Meter | Prometheus name | Type | Tags | Meaning |
 | --- | --- | --- | --- | --- |
-| `email.send` | `email_send_total` | counter | `sourceService` | Accepted SMTP sends. The send rate. |
-| `email.smtp` | `email_smtp_seconds_bucket`, `_count`, `_sum`, `_max` | histogram timer | `sourceService`, `outcome` (`success` or `failure`) | How long the SMTP call took. Buckets are on, so a p95 is possible. The trace span is also called `email.smtp`. The observation that creates the span is named `smtp.call` and is denied, so it is not exported. One name for both made Micrometer keep only a timer tagged `error` and drop this histogram. |
+| `email.send` | `email_send_total` | counter | `sourceService`, `priority` (`high` or `normal`) | Accepted SMTP sends. The send rate. |
+| `email.service.sends` | `email_service_sends_total` | counter | `sourceService` | Accepted SMTP sends per publisher. The per-minute count is `increase(email_service_sends_total[1m])`. Always on, including high priority. |
+| `email.smtp` | `email_smtp_seconds_bucket`, `_count`, `_sum`, `_max` | histogram timer | `sourceService`, `outcome` (`success` or `failure`), `priority` (`high` or `normal`) | How long the SMTP call took. Buckets are on, so a p95 is possible. The trace span is also called `email.smtp`. The observation that creates the span is named `smtp.call` and is denied, so it is not exported. One name for both made Micrometer keep only a timer tagged `error` and drop this histogram. |
 | `email.failure` | `email_failure_total` | counter | `bucket`, `sourceService` | Failures split into `TEMPORARY`, `PERMANENT`, and `UNKNOWN`. |
 | `email.dlt` | `email_dlt_total` | counter | none | Events published to the dead letter topic. Nothing consumes that topic, so this is not a lag. |
 | `email.send.failure.rate` | `email_send_failure_rate_percent` | gauge | none | Percent of SMTP outcomes that failed in the last 60 seconds on this instance. The Prometheus name ends in `_percent` because the meter's base unit is `percent`. |
 | `email.circuit.breaker.open` | `email_circuit_breaker_open` | gauge | `breaker=smtp` | 1 when the breaker is OPEN, 0 when it is closed or half-open. |
-| `email.consumer.lag` | `email_consumer_lag` | gauge | `topic=normal` or `high` | End offset minus the group's committed offset. The high group has no listener until slice 8, so its lag is the unconsumed log (0 while the topic is empty). |
+| `email.consumer.lag` | `email_consumer_lag` | gauge | `topic=normal` or `high` | End offset minus the group's committed offset. `topic=high` is the `{prefix}-high` group on `email.events.high`. |
 | `email.retry.depth` | `email_retry_depth` | gauge | `topic=retry-30s`, `retry-5m`, or `retry-1h` | The same measurement on the retry group. |
 
 Render and the S3 download also export the timers Micrometer creates for those observations: `email_render_seconds` and `email_s3_seconds` (count, sum, and max, tag `error` only, no histogram buckets), plus the long-task timers `email_render_active_seconds` and `email_s3_active_seconds`. No second meter is registered under those names, so they do not collide.
@@ -596,7 +646,7 @@ scripts/create-topics.sh           the six topics, used by compose
 scripts/create-bucket.sh           LocalStack ready-hook for the attachments bucket
 scripts/create-alerts.sh           LocalStack ready-hook for the alert topic and its queue
 scripts/upload-attachment          upload a local file to <service>/<name>
-samples/                           full-content, template, invalid, and attachment events
+samples/                           full-content, high-priority, template, invalid, and attachment events
 ```
 
 Packages are by feature, not by layer. The base package is `com.company.emailservice`.
@@ -607,4 +657,4 @@ Topic names, limits, timeouts, SMTP settings, retry delays and the template cach
 
 The HTML body limit is 500 KB measured as 512000 bytes (`500 * 1024`). Connect timeout defaults to 5 seconds and read timeout to 10 seconds; the design requires the timeouts and does not pick the numbers. Each instance's SMTP pool is the capacity split: 5 connections when four instances share the server's 20. The pool size is set by `email-service.capacity` (see "Protection").
 
-Observability settings are `email-service.observability.*` (source-service cap, alert topic, coalesce window, lag interval, metrics port). Tracing sample rate is `management.tracing.sampling.probability` (0.1 in production, 1.0 locally). CloudWatch export is `management.cloudwatch.metrics.export.enabled`, default false. See [Observability](#observability).
+Observability settings are `email-service.observability.*` (source-service cap, alert topic, coalesce window, lag interval, metrics port). Tracing sample rate is `management.tracing.sampling.probability` (0.1 in production, 1.0 locally). CloudWatch export is `management.cloudwatch.metrics.export.enabled`, default false. Fairness settings are `email-service.fairness.*` (default share, window, per-service overrides). See [Observability](#observability) and [Per-service fairness](#per-service-fairness).

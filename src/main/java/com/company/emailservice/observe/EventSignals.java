@@ -11,7 +11,8 @@ import org.springframework.stereotype.Component;
  *
  * <p>The message is the state name ({@code received}, {@code validated},
  * {@code rendered}, {@code sent}, {@code failed}, {@code retried},
- * {@code dead lettered}, {@code refused-by-breaker}, {@code no-permit}).
+ * {@code deferred}, {@code dead lettered}, {@code refused-by-breaker},
+ * {@code no-permit}).
  * The MDC already holds the event ids. A failure also carries {@code reason}
  * and {@code smtpReply}. Addresses inside the reason are masked. The body,
  * the template data and the attachment bytes are not arguments to these methods,
@@ -53,10 +54,22 @@ public class EventSignals {
      * The mail server accepted the message.
      *
      * @param sourceService publisher, used only as a bounded metric tag
+     * @param priority {@code high} or {@code normal}, a bounded metric tag
      */
-    public void sent(String sourceService) {
-        metrics.sent(sourceService);
+    public void sent(String sourceService, String priority) {
+        metrics.sent(sourceService, priority);
         log.atInfo().setMessage("sent").log();
+    }
+
+    /**
+     * The publishing service is over its share. The event was published to the
+     * 30-second retry topic as a deferral. This is not a failure: the failure
+     * counters are not touched and the status row stays {@code PENDING}.
+     *
+     * @param nextTopic the retry topic the event was deferred to
+     */
+    public void deferred(String nextTopic) {
+        log.atInfo().setMessage("deferred").addKeyValue("nextTopic", nextTopic).log();
     }
 
     /**

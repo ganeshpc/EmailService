@@ -28,6 +28,13 @@ public class ProtectionSettings {
     private int listenerConcurrency = 1;
 
     /**
+     * Consumer threads for {@code email.events.high}. Default 1.
+     * Unit: threads. Keep this at or below that topic's partition count (3 locally).
+     * Independent of {@link #listenerConcurrency}.
+     */
+    private int highListenerConcurrency = 1;
+
+    /**
      * Failure percentage inside the sliding window that opens the breaker.
      * Default 50. Unit: percent.
      */
@@ -66,6 +73,14 @@ public class ProtectionSettings {
 
     /** @param listenerConcurrency thread count from configuration */
     public void setListenerConcurrency(int listenerConcurrency) { this.listenerConcurrency = listenerConcurrency; }
+
+    /** @return high-topic consumer threads */
+    public int getHighListenerConcurrency() { return highListenerConcurrency; }
+
+    /** @param highListenerConcurrency high-topic thread count from configuration */
+    public void setHighListenerConcurrency(int highListenerConcurrency) {
+        this.highListenerConcurrency = highListenerConcurrency;
+    }
 
     /** @return failure percentage that opens the breaker */
     public float getFailureRateThreshold() { return failureRateThreshold; }

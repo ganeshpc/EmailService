@@ -18,7 +18,12 @@ import com.company.emailservice.failure.FailurePublisher;
 import com.company.emailservice.failure.RetrySchedule;
 import com.company.emailservice.failure.SendFailureMonitor;
 import com.company.emailservice.observe.EventSignals;
+import com.company.emailservice.config.CapacityPlan;
+import com.company.emailservice.config.CapacitySettings;
+import com.company.emailservice.config.FairnessSettings;
 import com.company.emailservice.send.OutboundMail;
+import com.company.emailservice.send.ServiceFairness;
+import java.time.Clock;
 import io.micrometer.observation.ObservationRegistry;
 import com.company.emailservice.status.Claim;
 import com.company.emailservice.status.SendStatusRepository;
@@ -89,6 +94,7 @@ class AttachmentCleanupTest {
                 mock(TemplateRenderer.class),
                 store,
                 sender,
+                new ServiceFairness(CapacityPlan.from(new CapacitySettings()), new FairnessSettings(), Clock.systemUTC()),
                 new FailureClassifier(),
                 mock(FailurePublisher.class),
                 new RetrySchedule(properties, new RetrySettings()),

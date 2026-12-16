@@ -65,6 +65,38 @@ public class KafkaConsumerConfig {
     }
 
     /**
+     * Factory for {@code email.events.high}. Its thread count is separate from the
+     * normal topic so a burst of bulk mail cannot occupy the high consumers, and
+     * the other way around. Keep the count at or below the high topic's partition
+     * count (3 in the local stack).
+     *
+     * @param consumerFactory Spring Boot's factory
+     * @param protection high-topic thread count
+     * @param kafkaProperties carries auto-startup and observation
+     * @param observations span registry; the listener reads {@code traceparent}
+     * @return the listener factory named {@code highKafkaListenerContainerFactory}
+     */
+    @Bean
+    public ConcurrentKafkaListenerContainerFactory<String, String> highKafkaListenerContainerFactory(
+            ConsumerFactory<String, String> consumerFactory,
+            ProtectionSettings protection,
+            KafkaProperties kafkaProperties,
+            ObservationRegistry observations) {
+        if (protection.getHighListenerConcurrency() < 1) {
+            throw new IllegalStateException(
+                    "email-service.protection.high-listener-concurrency must be at least 1");
+        }
+        ConcurrentKafkaListenerContainerFactory<String, String> factory =
+                new ConcurrentKafkaListenerContainerFactory<>();
+        factory.setConsumerFactory(consumerFactory);
+        factory.setConcurrency(protection.getHighListenerConcurrency());
+        factory.setAutoStartup(kafkaProperties.getListener().isAutoStartup());
+        manualCommits(factory);
+        observe(factory, kafkaProperties, observations);
+        return factory;
+    }
+
+    /**
      * Factory for the three retry topics. {@code max.poll.records} is 1 so the
      * listener never holds a second record while the first is paused for its delay.
      *

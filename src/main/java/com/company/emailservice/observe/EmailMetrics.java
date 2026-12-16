@@ -73,10 +73,23 @@ public class EmailMetrics {
                 .tag("topic", "retry-1h").register(registry);
     }
 
-    /** Records one accepted SMTP send. */
-    public void sent(String sourceService) {
+    /**
+     * Records one accepted SMTP send.
+     *
+     * @param sourceService publisher, capped as a tag
+     * @param priority {@code high} or {@code normal}; anything else is recorded as {@code normal}
+     */
+    public void sent(String sourceService, String priority) {
         String service = services.tag(sourceService);
-        Counter.builder("email.send").tag("sourceService", service).register(registry).increment();
+        String lane = "high".equals(priority) ? "high" : "normal";
+        Counter.builder("email.send")
+                .tag("sourceService", service)
+                .tag("priority", lane)
+                .register(registry)
+                .increment();
+        // Per-minute count is increase(email_service_sends_total[1m]). Always on,
+        // including high, so operators can see who is using the instance.
+        Counter.builder("email.service.sends").tag("sourceService", service).register(registry).increment();
         window.sent();
     }
 
@@ -85,12 +98,14 @@ public class EmailMetrics {
      *
      * @param sourceService publisher
      * @param outcome {@code success} or {@code failure}
+     * @param priority {@code high} or {@code normal}
      * @param nanos how long the SMTP call took
      */
-    public void smtp(String sourceService, String outcome, long nanos) {
+    public void smtp(String sourceService, String outcome, String priority, long nanos) {
         Timer.builder("email.smtp")
                 .tag("sourceService", services.tag(sourceService))
                 .tag("outcome", outcome)
+                .tag("priority", "high".equals(priority) ? "high" : "normal")
                 // Histogram buckets so the Grafana panel can compute a p95.
                 // sourceService is capped, so the extra series stay bounded.
                 .publishPercentileHistogram()

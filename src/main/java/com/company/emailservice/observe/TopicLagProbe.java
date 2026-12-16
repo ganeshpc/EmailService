@@ -19,10 +19,9 @@ import org.springframework.stereotype.Component;
  *
  * <p>Lag is the broker's end offset minus the group's committed offset, summed
  * across partitions. A group that has never committed is behind by the whole
- * log: nothing has been read. The high-priority group is not subscribed until
- * a later slice, so its lag is that unconsumed total (zero while the topic is
- * empty). Retry depth is the same measurement on the retry group. The dead
- * letter topic is a counter, not a lag, because nothing consumes it.
+ * log: nothing has been read. The high-priority group reads {@code email.events.high}.
+ * Retry depth is the same measurement on the retry group. The dead letter topic
+ * is a counter, not a lag, because nothing consumes it.
  *
  * <p>A broker error leaves the previous gauge values and logs the exception
  * class. Email processing does not depend on this probe.

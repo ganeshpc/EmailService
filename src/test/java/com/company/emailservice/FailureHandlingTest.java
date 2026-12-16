@@ -2,15 +2,22 @@ package com.company.emailservice;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.company.emailservice.config.EmailServiceProperties;
+import com.company.emailservice.config.FairnessSettings;
 import com.company.emailservice.config.RetrySettings;
-import com.company.emailservice.consumer.EmailEventProcessor;
 import com.company.emailservice.failure.FailureHeaders;
+import com.company.emailservice.observe.EventSignals;
+import com.company.emailservice.send.ServiceFairness;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import org.slf4j.LoggerFactory;
 import com.company.emailservice.smtp.ScriptedSmtpServer;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
@@ -19,7 +26,6 @@ import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
-import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -29,7 +35,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
-import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -91,13 +96,18 @@ class FailureHandlingTest {
     @Autowired private JdbcTemplate jdbc;
     @Autowired private EmailServiceProperties properties;
     @Autowired private RetrySettings retrySettings;
-    @Autowired private EmailEventProcessor processor;
+    @Autowired private ServiceFairness fairness;
+    @Autowired private FairnessSettings fairnessSettings;
+    @Autowired private MeterRegistry meters;
 
     /** Drops mail and reply scripts left by the previous scenario. */
     @BeforeEach
     void resetSmtp() {
         SMTP.reset();
         retrySettings.setDelay30s(Duration.ofMillis(200));
+        fairnessSettings.setWindow(Duration.ofMinutes(1));
+        fairnessSettings.setDefaultShare(0.5);
+        fairness.clear();
         retrySettings.setMaxUnknownAttempts(3);
     }
 
@@ -238,26 +248,120 @@ class FailureHandlingTest {
     }
 
     /**
-     * Scenario: a high-priority event fails once. The high listener is slice 8, so
-     * this test drives the processor the way that listener will, and reads the
-     * high topic with its own consumer.
-     * Expected: after the delay the original event is on {@code email.events.high}.
+     * Scenario: a high-priority event is published to {@code email.events.high}.
+     * Expected: the high consumer sends it once.
      */
     @Test
-    void highPriorityFailureReturnsToTheHighTopic() throws Exception {
+    void highEventIsConsumedFromTheHighTopicAndSent() throws Exception {
+        String eventId = "high-ok";
+        kafkaTemplate.send(properties.getTopics().getHigh(), eventId, event(eventId, "high")).get(15, TimeUnit.SECONDS);
+
+        awaitStatus(eventId, "SENT");
+        assertThat(SMTP.messages().stream().filter(body -> body.contains("Subject " + eventId))).hasSize(1);
+        assertThat(KafkaRecords.containsKey(
+                KAFKA.getBootstrapServers(), properties.getTopics().getRetry30s(), eventId, Duration.ofMillis(400)))
+                .isFalse();
+    }
+
+    /**
+     * Scenario: a high-priority event fails once, then the server accepts it.
+     * Expected: the retry comes back on {@code email.events.high} with attempt 1,
+     * and the mail is sent once. The row ends SENT.
+     */
+    @Test
+    void retriedHighEventReturnsToTheHighTopicAndIsSentOnce() throws Exception {
         String eventId = "high-1";
-        String json = event(eventId, "high");
         SMTP.failDataNext(451, "4.7.0 try again later");
-        Acknowledgment acknowledgment = mock(Acknowledgment.class);
+        kafkaTemplate.send(properties.getTopics().getHigh(), eventId, event(eventId, "high")).get(15, TimeUnit.SECONDS);
 
-        processor.process(eventId, json, properties.getTopics().getHigh(), new RecordHeaders(), acknowledgment);
-
-        verify(acknowledgment).acknowledge();
-        ConsumerRecord<String, String> returned = awaitKey(properties.getTopics().getHigh(), eventId);
+        ConsumerRecord<String, String> returned = KafkaRecords.await(
+                KAFKA.getBootstrapServers(),
+                properties.getTopics().getHigh(),
+                record -> eventId.equals(record.key()) && "1".equals(header(record, FailureHeaders.ATTEMPT)),
+                Duration.ofSeconds(30));
         assertThat(returned.value()).contains("\"priority\":\"high\"");
-        assertThat(header(returned, FailureHeaders.ATTEMPT)).isEqualTo("1");
-        awaitStatus(eventId, "PENDING");
-        assertThat(SMTP.messages()).noneMatch(body -> body.contains(eventId));
+        awaitStatus(eventId, "SENT");
+        assertThat(SMTP.messages().stream().filter(body -> body.contains("Subject " + eventId))).hasSize(1);
+    }
+
+    /**
+     * Scenario: quiet-service has sent, so the window is contended. The share is
+     * set to 1 percent for this test so a handful of events pass the real
+     * one-minute capacity (12 per second times 60). bulk-service then sends past
+     * that share.
+     * Expected: the overflow is deferred (header, log line, row PENDING, not a
+     * failure). quiet-service's next event is sent while that row is still PENDING.
+     * The deferred events are sent once the delay elapses.
+     */
+    @Test
+    void aServiceOverItsShareIsDeferredWhileAnotherServiceKeepsSending() throws Exception {
+        fairnessSettings.setDefaultShare(0.01);
+        fairness.clear();
+        retrySettings.setDelay30s(Duration.ofSeconds(5));
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        ((Logger) LoggerFactory.getLogger(EventSignals.class)).addAppender(logs);
+        double failuresBefore = failureCount();
+        try {
+            publish("quiet-1", eventFor("quiet-1", "quiet-service", "normal"));
+            awaitStatus("quiet-1", "SENT");
+            for (int i = 1; i <= 12; i++) {
+                publish("bulk-" + i, eventFor("bulk-" + i, "bulk-service", "normal"));
+            }
+            ConsumerRecord<String, String> deferred = KafkaRecords.await(
+                    KAFKA.getBootstrapServers(),
+                    properties.getTopics().getRetry30s(),
+                    record -> record.key() != null
+                            && record.key().startsWith("bulk-")
+                            && "fairness".equals(header(record, FailureHeaders.DEFERRAL)),
+                    Duration.ofSeconds(15));
+            assertThat(header(deferred, FailureHeaders.ATTEMPT)).isNull();
+            assertThat(header(deferred, FailureHeaders.DUE_AT)).isNotBlank();
+            assertThat(statusOf(deferred.key())).isEqualTo("PENDING");
+            assertThat(logs.list).anyMatch(event -> "deferred".equals(event.getMessage()));
+            assertThat(failureCount()).isEqualTo(failuresBefore);
+
+            long started = System.nanoTime();
+            publish("quiet-2", eventFor("quiet-2", "quiet-service", "normal"));
+            awaitStatus("quiet-2", "SENT");
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            assertThat(elapsedMs).isLessThan(2_000);
+            assertThat(statusOf(deferred.key())).isEqualTo("PENDING");
+
+            // Deferral is proven. bulk-service would stay over a 1 percent share until
+            // the one-minute window rolls over, which may be longer than this test
+            // waits. Lifting the share stands in for "the window now has room": the
+            // deferred events come back from the retry topic and are each sent once.
+            fairnessSettings.setDefaultShare(1.0);
+            for (int i = 1; i <= 12; i++) {
+                String id = "bulk-" + i;
+                awaitStatus(id, "SENT");
+                assertThat(SMTP.messages().stream().filter(body -> body.contains("Subject " + id))).hasSize(1);
+            }
+        } finally {
+            ((Logger) LoggerFactory.getLogger(EventSignals.class)).detachAppender(logs);
+            retrySettings.setDelay30s(Duration.ofMillis(200));
+        }
+    }
+
+    /**
+     * Scenario: two services each send two events, under a half share of a
+     * one-second capacity of 12.
+     * Expected: nothing is deferred. All four are sent.
+     */
+    @Test
+    void underTheShareNothingIsDeferred() throws Exception {
+        fairness.clear();
+        publish("under-a1", eventFor("under-a1", "alpha-service", "normal"));
+        publish("under-a2", eventFor("under-a2", "alpha-service", "normal"));
+        publish("under-b1", eventFor("under-b1", "beta-service", "normal"));
+        publish("under-b2", eventFor("under-b2", "beta-service", "normal"));
+        for (String id : List.of("under-a1", "under-a2", "under-b1", "under-b2")) {
+            awaitStatus(id, "SENT");
+            assertThat(KafkaRecords.containsKey(
+                    KAFKA.getBootstrapServers(), properties.getTopics().getRetry30s(), id, Duration.ofMillis(300)))
+                    .isFalse();
+        }
     }
 
     /**
@@ -351,10 +455,18 @@ class FailureHandlingTest {
         return FailureHeaders.read(record.headers(), name);
     }
 
+    private double failureCount() {
+        return meters.find("email.failure").counters().stream().mapToDouble(Counter::count).sum();
+    }
+
     private static String event(String eventId, String priority) {
+        return eventFor(eventId, "order-service", priority);
+    }
+
+    private static String eventFor(String eventId, String sourceService, String priority) {
         return """
-                {"eventId":"%s","sourceService":"order-service","schemaVersion":1,"priority":"%s","to":["ganesh@example.com"],"subject":"Subject %s","bodyHtml":"<p>Hello</p>"}
-                """.formatted(eventId, priority, eventId);
+                {"eventId":"%s","sourceService":"%s","schemaVersion":1,"priority":"%s","to":["ganesh@example.com"],"subject":"Subject %s","bodyHtml":"<p>Hello</p>"}
+                """.formatted(eventId, sourceService, priority, eventId);
     }
 
     private static String missingTo(String eventId) {

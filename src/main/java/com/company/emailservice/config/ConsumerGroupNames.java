@@ -15,7 +15,7 @@ import org.springframework.stereotype.Component;
  *
  * <p>Each listener now has its own group, built from one prefix. The deployment's
  * IAM policy grants {@code prefix*}, so the prefix is the only value that changes
- * per environment. Slice 8 uses {@link #high()} for the high-priority listener.
+ * per environment. The high-priority listener uses {@link #high()}.
  */
 @Component
 public class ConsumerGroupNames {
@@ -51,7 +51,7 @@ public class ConsumerGroupNames {
     }
 
     /**
-     * Group slice 8 will use for {@code email.events.high}. Nothing subscribes yet.
+     * Group for {@code email.events.high}. Offsets are independent of the normal topic.
      *
      * @return {@code <prefix>-high}
      */

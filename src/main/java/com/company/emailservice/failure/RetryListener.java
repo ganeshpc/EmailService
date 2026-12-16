@@ -111,7 +111,11 @@ public class RetryListener {
                 return;
             }
             publisher.republishToMain(record.key(), record.value(), record.headers());
-            log.info("retried event is due and was republished to its main topic");
+            if (FailureHeaders.read(record.headers(), FailureHeaders.DEFERRAL) != null) {
+                log.info("deferred event is due and was republished to its main topic");
+            } else {
+                log.info("retried event is due and was republished to its main topic");
+            }
             acknowledgment.acknowledge();
         } finally {
             EventMdc.clear();

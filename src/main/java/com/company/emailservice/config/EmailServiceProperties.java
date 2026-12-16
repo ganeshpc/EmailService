@@ -61,9 +61,10 @@ public class EmailServiceProperties {
         public String normal = "email.events.normal";
 
         /**
-         * High-priority events such as one-time passwords. Publishers with permission
-         * produce to it. This slice does not consume it; a later slice adds a consumer
-         * that takes send permits first. Default {@code email.events.high}.
+         * High-priority events such as one-time passwords. Publishers with write
+         * permission on this topic produce to it. {@code HighPriorityListener}
+         * consumes it and takes send permits before normal mail.
+         * Default {@code email.events.high}.
          */
         public String high = "email.events.high";
 

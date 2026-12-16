@@ -1,5 +1,6 @@
 package com.company.emailservice.consumer;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -26,7 +27,12 @@ import com.company.emailservice.failure.FailurePublisher;
 import com.company.emailservice.failure.RetrySchedule;
 import com.company.emailservice.failure.SendFailureMonitor;
 import com.company.emailservice.observe.EventSignals;
+import com.company.emailservice.config.CapacityPlan;
+import com.company.emailservice.config.CapacitySettings;
+import com.company.emailservice.config.FairnessSettings;
 import com.company.emailservice.send.OutboundMail;
+import com.company.emailservice.send.ServiceFairness;
+import java.time.Clock;
 import io.micrometer.observation.ObservationRegistry;
 import com.company.emailservice.send.SendPermitUnavailableException;
 import com.company.emailservice.status.Claim;
@@ -37,6 +43,7 @@ import com.company.emailservice.failure.TemplateException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.junit.jupiter.api.BeforeEach;
+import java.time.Duration;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
 import org.springframework.dao.DataAccessResourceFailureException;
@@ -80,6 +87,7 @@ class EmailEventProcessorTest {
                 templates,
                 attachments,
                 sender,
+                new ServiceFairness(CapacityPlan.from(new CapacitySettings()), new FairnessSettings(), Clock.systemUTC()),
                 new FailureClassifier(),
                 publisher,
                 new RetrySchedule(properties, new RetrySettings()),
@@ -312,6 +320,62 @@ class EmailEventProcessorTest {
         order.verify(templates).render(eq("order-service"), eq("order-shipped"), eq(1), any());
         order.verify(attachments).fetch(any(), eq("order-service"));
         order.verify(sender).send(any(), eq("<p>Hi</p>"), any());
+    }
+
+    /**
+     * Scenario: the service has already used its whole per-window capacity.
+     * Expected: the event is deferred, not sent. No retry attempt, no failure
+     * publish, no permit taken. The offset is committed and the claim ran, so the
+     * row would be PENDING. The signal is {@code deferred}, not {@code failed}.
+     */
+    @Test
+    void overShareDefersInsteadOfFailing() {
+        CapacitySettings capacity = new CapacitySettings();
+        capacity.setInstances(1);
+        capacity.setTotalRatePerSecond(4);
+        capacity.setTotalConnections(1);
+        capacity.setRatePerSecond(4);
+        FairnessSettings tightSettings = new FairnessSettings();
+        tightSettings.setWindow(Duration.ofSeconds(1));
+        tightSettings.setDefaultShare(0.5);
+        ServiceFairness tight = new ServiceFairness(
+                CapacityPlan.from(capacity), tightSettings, Clock.systemUTC());
+        for (int i = 0; i < 4; i++) {
+            assertThat(tight.tryReserve("order-service", "normal")).isTrue();
+        }
+        EventSignals signals = mock(EventSignals.class);
+        EmailServiceProperties properties = new EmailServiceProperties();
+        EmailEventProcessor deferred = new EmailEventProcessor(
+                new EmailEventParser(new ObjectMapper(), properties),
+                statuses,
+                new HtmlBodySanitizer(),
+                templates,
+                attachments,
+                sender,
+                tight,
+                new FailureClassifier(),
+                publisher,
+                new RetrySchedule(properties, new RetrySettings()),
+                mock(SendFailureMonitor.class),
+                properties,
+                signals,
+                ObservationRegistry.NOOP);
+
+        deferred.process(EVENT_ID, validEvent(), acknowledgment);
+
+        verify(publisher).publishDeferral(
+                eq(EVENT_ID), anyString(), eq("email.retry.30s"), eq("email.events.normal"), any());
+        verify(publisher, never()).publishRetry(any(), any(), any(), anyInt(), any(), any());
+        verify(publisher, never()).publishDeadLetter(any(), any(), anyInt(), any(), any());
+        verify(statuses).claim(eq(EVENT_ID), eq("order-service"), any());
+        verify(statuses, never()).markSent(any());
+        verify(statuses, never()).markFailed(any(), any());
+        verify(sender, never()).ensureCapacity(any());
+        verify(sender, never()).send(any(), any(), any());
+        verify(signals).deferred("email.retry.30s");
+        verify(signals, never()).failed(any(), any());
+        verify(signals, never()).retried(any(), anyInt(), any(), any());
+        verify(acknowledgment).acknowledge();
     }
 
     /**

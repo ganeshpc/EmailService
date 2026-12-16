@@ -19,7 +19,11 @@ import com.company.emailservice.failure.FailureClassifier;
 import com.company.emailservice.failure.FailurePublisher;
 import com.company.emailservice.failure.RetrySchedule;
 import com.company.emailservice.failure.SendFailureMonitor;
+import com.company.emailservice.config.CapacityPlan;
+import com.company.emailservice.config.CapacitySettings;
+import com.company.emailservice.config.FairnessSettings;
 import com.company.emailservice.send.OutboundMail;
+import com.company.emailservice.send.ServiceFairness;
 import com.company.emailservice.status.Claim;
 import com.company.emailservice.status.SendStatusRepository;
 import com.company.emailservice.template.RenderedEmail;
@@ -83,6 +87,7 @@ class ObservabilityProcessorTest {
                 templates,
                 mock(AttachmentStore.class),
                 sender,
+                new ServiceFairness(CapacityPlan.from(new CapacitySettings()), new FairnessSettings(), Clock.systemUTC()),
                 new FailureClassifier(),
                 mock(FailurePublisher.class),
                 new RetrySchedule(properties, new RetrySettings()),
@@ -177,12 +182,19 @@ class ObservabilityProcessorTest {
         tiny.setMaxSourceServices(2);
         SimpleMeterRegistry capped = new SimpleMeterRegistry();
         EmailMetrics metrics = new EmailMetrics(capped, tiny);
-        metrics.sent("alpha");
-        metrics.sent("beta");
-        metrics.sent("gamma");
-        metrics.smtp("alpha", "success", 2_000_000);
-        assertThat(capped.get("email.send").tag("sourceService", "other").counter().count()).isEqualTo(1);
-        assertThat(capped.get("email.smtp").tag("outcome", "success").tag("sourceService", "alpha").timer().count()).isEqualTo(1);
+        metrics.sent("alpha", "normal");
+        metrics.sent("beta", "normal");
+        metrics.sent("gamma", "high");
+        metrics.smtp("alpha", "success", "normal", 2_000_000);
+        assertThat(capped.get("email.send").tag("sourceService", "other").tag("priority", "high").counter().count())
+                .isEqualTo(1);
+        assertThat(capped.get("email.service.sends").tag("sourceService", "alpha").counter().count()).isEqualTo(1);
+        assertThat(capped.get("email.smtp")
+                .tag("outcome", "success")
+                .tag("sourceService", "alpha")
+                .tag("priority", "normal")
+                .timer()
+                .count()).isEqualTo(1);
         assertThat(capped.get("email.send.failure.rate").gauge().value()).isEqualTo(0);
         metrics.failed(com.company.emailservice.failure.FailureBucket.PERMANENT, "alpha");
         // Three accepted sends and one failure in the same minute: 100 * 1 / 4.

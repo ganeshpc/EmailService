@@ -74,7 +74,7 @@ class CloudWatchMetricNamesTest {
                 .tag("breaker", "smtp")
                 .register(registry);
 
-        metrics.sent("order-service");
+        metrics.sent("order-service", "normal");
         metrics.failed(FailureBucket.PERMANENT, "order-service");
         metrics.deadLettered();
         now.addAndGet(Duration.ofMinutes(1).toMillis());

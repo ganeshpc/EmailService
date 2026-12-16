@@ -20,6 +20,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.observation.Observation;
 import io.micrometer.observation.ObservationRegistry;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.atomic.LongAdder;
@@ -51,21 +52,26 @@ import org.springframework.stereotype.Component;
  * The process is alive. The breaker state is an alert, not liveness. There is no
  * health indicator for the breaker.
  *
- * <p>Slice 8 will give {@code high} first claim on permits. {@link #ensureCapacity}
- * already takes the priority so that call site does not have to change shape.
+ * <p>{@link #ensureCapacity} takes the priority. High waiters receive the next
+ * permit ahead of normal waiters. The bulkhead below is shared: both priorities
+ * together cannot hold more SMTP calls than this instance's connection cap.
  */
 @Component
 public class ProtectedSend implements OutboundMail {
 
     private static final Logger log = LoggerFactory.getLogger(ProtectedSend.class);
 
-    /** Container id of {@code NormalPriorityListener}. The retry container is not paused. */
+    /** Normal-topic container. Paused with {@link #HIGH_LISTENER_ID}. The retry container is not paused. */
     static final String MAIN_LISTENER_ID = "email-normal";
+
+    /** High-topic container. Same breaker pause and resume as the normal container. */
+    static final String HIGH_LISTENER_ID = "email-high";
 
     private final SmtpEmailSender smtp;
     private final FailureClassifier classifier;
     private final KafkaListenerEndpointRegistry listeners;
     private final RateLimiter rateLimiter;
+    private final PriorityPermitGate permits;
     private final Bulkhead bulkhead;
     private final CircuitBreaker circuitBreaker;
     private final LongAdder permitTimeouts = new LongAdder();
@@ -103,6 +109,9 @@ public class ProtectedSend implements OutboundMail {
                 .limitRefreshPeriod(Duration.ofSeconds(1))
                 .timeoutDuration(protection.getPermitTimeout())
                 .build());
+        // Only the gate calls the limiter, so a normal thread cannot take a permit
+        // while a high thread is already waiting.
+        this.permits = new PriorityPermitGate(rateLimiter);
         this.bulkhead = Bulkhead.of("smtp-send", BulkheadConfig.custom()
                 .maxConcurrentCalls(plan.connections())
                 .maxWaitDuration(protection.getPermitTimeout())
@@ -124,8 +133,9 @@ public class ProtectedSend implements OutboundMail {
     }
 
     /**
-     * Pauses the main listener when the breaker opens, and resumes it for the
-     * half-open test and after it closes. Registered once the bean exists.
+     * Pauses the normal and high listeners when the breaker opens, and resumes
+     * both for the half-open test and after it closes. The retry listener keeps
+     * running; it only republishes. Registered once the bean exists.
      */
     @PostConstruct
     public void watchBreaker() {
@@ -138,39 +148,43 @@ public class ProtectedSend implements OutboundMail {
             CircuitBreaker.State to = event.getStateTransition().getToState();
             log.info("circuit breaker {}", event.getStateTransition());
             if (to == CircuitBreaker.State.OPEN) {
-                log.info("circuit breaker open; pausing the main listener. Events stay on the topic.");
+                log.info("circuit breaker open; pausing the normal and high listeners. Events stay on the topic.");
                 alerts.breakerOpened();
-                pauseMain(true);
+                pauseListeners(true);
             } else if (to == CircuitBreaker.State.CLOSED) {
-                log.info("circuit breaker closed; resuming the main listener");
+                log.info("circuit breaker closed; resuming the normal and high listeners");
                 alerts.breakerClosed();
-                pauseMain(false);
+                pauseListeners(false);
             } else {
-                log.info("circuit breaker {}; resuming the main listener", to);
-                pauseMain(false);
+                log.info("circuit breaker {}; resuming the normal and high listeners", to);
+                pauseListeners(false);
             }
         });
     }
 
     /**
      * Permit and open-breaker check, before a status row is written.
+     * A refused permit throws. The processor does not insert a row and does not
+     * commit the offset.
      *
-     * @param priority {@code normal} today; slice 8 passes {@code high} first
+     * @param priority {@code high} takes the next permit ahead of {@code normal}
      */
     @Override
     public void ensureCapacity(String priority) {
         if (circuitBreaker.getState() == CircuitBreaker.State.OPEN) {
             throw CallNotPermittedException.createCallNotPermittedException(circuitBreaker);
         }
-        // One limiter for now. High priority will take from it before normal does.
-        if (!"high".equals(priority) && !"normal".equals(priority)) {
-            log.debug("send priority {} uses the shared limiter", priority);
-        }
-        if (!rateLimiter.acquirePermission()) {
+        Duration timeout = rateLimiter.getRateLimiterConfig().getTimeoutDuration();
+        if (!permits.acquire(priority, timeout)) {
             permitTimeouts.increment();
-            throw new SendPermitUnavailableException(
-                    "no send permit within " + rateLimiter.getRateLimiterConfig().getTimeoutDuration());
+            throw new SendPermitUnavailableException("no send permit within " + timeout);
         }
+    }
+
+    /** Stops the permit dispatcher when the context closes. */
+    @PreDestroy
+    public void stopPermits() {
+        permits.close();
     }
 
     /**
@@ -191,9 +205,9 @@ public class ProtectedSend implements OutboundMail {
                     .contextualName("email.smtp")
                     .observe(() -> circuitBreaker.executeRunnable(
                             () -> smtp.send(content, sanitizedHtml, attachments)));
-            metrics.smtp(content.sourceService(), "success", System.nanoTime() - started);
+            metrics.smtp(content.sourceService(), "success", content.priority(), System.nanoTime() - started);
         } catch (RuntimeException ex) {
-            metrics.smtp(content.sourceService(), "failure", System.nanoTime() - started);
+            metrics.smtp(content.sourceService(), "failure", content.priority(), System.nanoTime() - started);
             throw ex;
         } finally {
             bulkhead.releasePermission();
@@ -232,16 +246,22 @@ public class ProtectedSend implements OutboundMail {
         return classifier.classify(failure).circuitBreakerSignal();
     }
 
-    private void pauseMain(boolean pause) {
-        MessageListenerContainer container = listeners.getListenerContainer(MAIN_LISTENER_ID);
-        if (container == null) {
-            log.warn("main listener {} is not registered yet", MAIN_LISTENER_ID);
-            return;
-        }
-        if (pause) {
-            container.pause();
-        } else {
-            container.resume();
+    /**
+     * Pauses or resumes both main containers. A missing container is logged and
+     * skipped so the other one still moves. The retry container is not in this list.
+     */
+    private void pauseListeners(boolean pause) {
+        for (String id : List.of(MAIN_LISTENER_ID, HIGH_LISTENER_ID)) {
+            MessageListenerContainer container = listeners.getListenerContainer(id);
+            if (container == null) {
+                log.warn("listener {} is not registered yet", id);
+                continue;
+            }
+            if (pause) {
+                container.pause();
+            } else {
+                container.resume();
+            }
         }
     }
 }

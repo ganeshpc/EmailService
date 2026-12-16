@@ -36,6 +36,12 @@ public final class FailureHeaders {
     /** Main topic the publisher used ({@code email.events.normal} or {@code email.events.high}). */
     public static final String ORIGINAL_TOPIC = "email-original-topic";
 
+    /**
+     * Present when the record was deferred for per-service fairness, not because
+     * a send failed. The value is {@code fairness}. There is no attempt increment.
+     */
+    public static final String DEFERRAL = "email-deferral";
+
     /** Epoch millis when the event was published to the dead letter topic. DLT only. */
     public static final String DEAD_LETTERED_AT = "email-dead-lettered-at";
 

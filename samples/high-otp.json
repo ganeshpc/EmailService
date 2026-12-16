@@ -1,0 +1,11 @@
+{
+  "eventId": "sample-high-otp-1",
+  "sourceService": "auth-service",
+  "schemaVersion": 1,
+  "correlationId": "login-42",
+  "priority": "high",
+  "to": ["ganesh@example.com"],
+  "subject": "Your sign-in code",
+  "bodyHtml": "<p>Your sign-in code is 123456.</p>",
+  "bodyText": "Your sign-in code is 123456."
+}

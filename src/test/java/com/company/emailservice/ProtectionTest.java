@@ -87,9 +87,11 @@ class ProtectionTest {
         protectedSend.circuitBreaker().reset();
         protectedSend.rateLimiter().changeLimitForPeriod(1_000);
         protectedSend.rateLimiter().changeTimeoutDuration(Duration.ofSeconds(2));
-        MessageListenerContainer container = registry.getListenerContainer("email-normal");
-        if (container != null && container.isPauseRequested()) {
-            container.resume();
+        for (String id : List.of("email-normal", "email-high")) {
+            MessageListenerContainer container = registry.getListenerContainer(id);
+            if (container != null && container.isPauseRequested()) {
+                container.resume();
+            }
         }
     }
 
@@ -99,12 +101,13 @@ class ProtectionTest {
     }
 
     /**
-     * Scenario: both listeners are running.
-     * Expected: their group ids are the prefix plus -normal and -retry, and they differ.
+     * Scenario: the three listeners are running.
+     * Expected: group ids are the prefix plus -normal, -high and -retry, and they differ.
      */
     @Test
     void listenerGroupsAreSeparate() {
         assertThat(registry.getListenerContainer("email-normal").getGroupId()).isEqualTo("email-protection-test-normal");
+        assertThat(registry.getListenerContainer("email-high").getGroupId()).isEqualTo("email-protection-test-high");
         assertThat(registry.getListenerContainer("email-retry").getGroupId()).isEqualTo("email-protection-test-retry");
     }
 
@@ -133,9 +136,9 @@ class ProtectionTest {
 
     /**
      * Scenario: SMTP fails every send, then recovers while two events are still in the topic.
-     * Expected: the breaker opens and the main container is paused. The waiting events are
-     * not sent and not put on a retry topic. After recovery the half-open test closes the
-     * breaker and each waiting event is sent once.
+     * Expected: the breaker opens and both the normal and high containers are paused.
+     * The waiting events are not sent and not put on a retry topic. After recovery the
+     * half-open test closes the breaker and each waiting event is sent once.
      */
     @Test
     void openBreakerPausesThenHalfOpenSendsWaitingEventsOnce() throws Exception {
@@ -145,14 +148,19 @@ class ProtectionTest {
         }
         await().atMost(Duration.ofSeconds(20)).until(
                 () -> protectedSend.circuitBreaker().getState() == CircuitBreaker.State.OPEN);
+        assertThat(registry.getListenerContainer("email-normal").isPauseRequested()).isTrue();
+        assertThat(registry.getListenerContainer("email-high").isPauseRequested()).isTrue();
         registry.getListenerContainer("email-normal").pause();
+        registry.getListenerContainer("email-high").pause();
         Thread.sleep(1_000);
 
         publish("wait-a");
         publish("wait-b");
+        publish("wait-h", "high", properties.getTopics().getHigh());
         Thread.sleep(500);
         assertThat(statusOf("wait-a")).isNull();
         assertThat(statusOf("wait-b")).isNull();
+        assertThat(statusOf("wait-h")).isNull();
         assertThat(KafkaRecords.containsKey(KAFKA.getBootstrapServers(), properties.getTopics().getRetry30s(), "wait-a", Duration.ofSeconds(1)))
                 .isFalse();
 
@@ -160,10 +168,52 @@ class ProtectionTest {
         await().atMost(Duration.ofSeconds(20)).until(
                 () -> protectedSend.circuitBreaker().getState() == CircuitBreaker.State.CLOSED);
         assertThat(registry.getListenerContainer("email-normal").isPauseRequested()).isFalse();
+        assertThat(registry.getListenerContainer("email-high").isPauseRequested()).isFalse();
         awaitStatus("wait-a", "SENT");
         awaitStatus("wait-b", "SENT");
+        awaitStatus("wait-h", "SENT");
         assertThat(SMTP.messages().stream().filter(body -> body.contains("Subject wait-a"))).hasSize(1);
         assertThat(SMTP.messages().stream().filter(body -> body.contains("Subject wait-b"))).hasSize(1);
+        assertThat(SMTP.messages().stream().filter(body -> body.contains("Subject wait-h"))).hasSize(1);
+    }
+
+    /**
+     * Scenario: one permit per second and a backlog of normal events. Two high
+     * events are published after the first normal send.
+     * Expected: both high events are accepted before the remaining normal backlog.
+     */
+    @Test
+    void highEventsPublishedLaterAreSentBeforeTheRemainingNormalBacklog() throws Exception {
+        protectedSend.rateLimiter().changeLimitForPeriod(1);
+        protectedSend.rateLimiter().changeTimeoutDuration(Duration.ofMillis(1));
+        while (protectedSend.rateLimiter().acquirePermission()) {
+            // Drop permits left by the wide-open limit, so the backlog has to wait.
+        }
+        protectedSend.rateLimiter().changeTimeoutDuration(Duration.ofSeconds(8));
+        for (int i = 0; i < 6; i++) {
+            publish("ord-" + i);
+        }
+        await().atMost(Duration.ofSeconds(8)).until(() -> sentCount("ord-") >= 1);
+        publish("hi-0", "high", properties.getTopics().getHigh());
+        publish("hi-1", "high", properties.getTopics().getHigh());
+        for (int i = 0; i < 6; i++) {
+            awaitStatus("ord-" + i, "SENT");
+        }
+        awaitStatus("hi-0", "SENT");
+        awaitStatus("hi-1", "SENT");
+
+        List<String> order = new java.util.ArrayList<>();
+        for (String body : SMTP.messages()) {
+            if (body.contains("Subject hi-")) {
+                order.add("h");
+            } else if (body.contains("Subject ord-")) {
+                order.add("n");
+            }
+        }
+        int firstHigh = order.indexOf("h");
+        assertThat(firstHigh).isGreaterThanOrEqualTo(0);
+        assertThat(order.get(firstHigh + 1)).isEqualTo("h");
+        assertThat(order.subList(firstHigh + 2, order.size())).isNotEmpty().allMatch("n"::equals);
     }
 
     /**
@@ -245,7 +295,22 @@ class ProtectionTest {
     }
 
     private void publish(String eventId) throws Exception {
-        kafka.send(properties.getTopics().getNormal(), eventId, event(eventId)).get(15, TimeUnit.SECONDS);
+        publish(eventId, "normal", properties.getTopics().getNormal());
+    }
+
+    private void publish(String eventId, String priority, String topic) throws Exception {
+        kafka.send(topic, eventId, event(eventId, priority)).get(15, TimeUnit.SECONDS);
+    }
+
+    /** @param prefix subject prefix, such as {@code ord-} */
+    private int sentCount(String prefix) {
+        int count = 0;
+        for (String body : SMTP.messages()) {
+            if (body.contains("Subject " + prefix)) {
+                count++;
+            }
+        }
+        return count;
     }
 
     private void awaitStatus(String eventId, String status) {
@@ -260,8 +325,12 @@ class ProtectionTest {
     }
 
     private static String event(String eventId) {
+        return event(eventId, "normal");
+    }
+
+    private static String event(String eventId, String priority) {
         return """
-                {"eventId":"%s","sourceService":"order-service","schemaVersion":1,"priority":"normal","to":["ganesh@example.com"],"subject":"Subject %s","bodyHtml":"<p>Hello</p>"}
-                """.formatted(eventId, eventId);
+                {"eventId":"%s","sourceService":"order-service","schemaVersion":1,"priority":"%s","to":["ganesh@example.com"],"subject":"Subject %s","bodyHtml":"<p>Hello</p>"}
+                """.formatted(eventId, priority, eventId);
     }
 }

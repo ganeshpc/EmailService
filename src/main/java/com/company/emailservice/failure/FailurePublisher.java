@@ -101,6 +101,34 @@ public class FailurePublisher {
     }
 
     /**
+     * Puts the event on {@code email.retry.30s} because the publishing service is
+     * over its share. This is not a failure. The attempt header is copied when the
+     * event already had one, and it is not increased. No failure reason, bucket,
+     * or dead-letter header is set. The retry listener waits out the 30-second
+     * delay and republishes to the main topic for the body's priority. The status
+     * row stays {@code PENDING}.
+     *
+     * @param key event id
+     * @param value original JSON body
+     * @param retryTopic the 30-second retry topic
+     * @param originalTopic main topic the record was read from
+     * @param inbound headers already on the record; an existing attempt is kept
+     */
+    public void publishDeferral(
+            String key, String value, String retryTopic, String originalTopic, Headers inbound) {
+        Instant due = schedule.dueAt(schedule.delayOf(retryTopic), clock.instant());
+        Headers headers = new RecordHeaders();
+        String attempt = FailureHeaders.read(inbound, FailureHeaders.ATTEMPT);
+        if (attempt != null) {
+            headers.add(FailureHeaders.ATTEMPT, FailureHeaders.utf8(attempt));
+        }
+        headers.add(FailureHeaders.ORIGINAL_TOPIC, FailureHeaders.utf8(originalTopic));
+        headers.add(FailureHeaders.DEFERRAL, FailureHeaders.utf8("fairness"));
+        headers.add(FailureHeaders.DUE_AT, FailureHeaders.utf8(Long.toString(due.toEpochMilli())));
+        send(retryTopic, key, value, headers);
+    }
+
+    /**
      * Puts the original event on the dead letter topic. Call this before marking
      * the status row {@code FAILED}. If the process dies after this publish and
      * before the offset commit, a redelivery may publish a second DLT record.

@@ -87,7 +87,7 @@ logging:
       console: logstash
 
 email-service:
-  # One prefix. Listeners append -normal, -retry and (slice 8) -high.
+  # One prefix. Listeners append -normal, -high and -retry.
   # The task role allows this prefix with a wildcard.
   consumer-group-prefix: email-service
   topics:
@@ -164,12 +164,26 @@ email-service:
     permit-timeout: 1s
     # Threads reading email.events.normal. Stay at or below that topic's partition count (12 locally).
     listener-concurrency: 1
+    # Threads reading email.events.high. Stay at or below that topic's partition count (3 locally).
+    high-listener-concurrency: 1
     # Percent of the sliding window. Three systemic failures in a row open the breaker.
     failure-rate-threshold: 50
     sliding-window-size: 10
     minimum-number-of-calls: 3
     open-wait: 30s
     half-open-calls: 1
+  fairness:
+    # While another service has also sent in this window, each service may use
+    # this fraction of the instance's capacity (rate per second times the window).
+    # Past that, further events are deferred to email.retry.30s. They are not failed.
+    # A service alone in the window may use the whole capacity. 1.0 disables deferral.
+    # Default 0.5. High priority is never deferred.
+    default-share: 0.5
+    # How long the per-service send count is remembered. Default 1 minute.
+    window: 1m
+    # Optional per-service fractions that replace default-share. Empty unless set.
+    # shares:
+    #   billing-service: 0.8
   security:
     # Claim that names the calling service. A token without it is rejected (401).
     service-name-claim: service_name
