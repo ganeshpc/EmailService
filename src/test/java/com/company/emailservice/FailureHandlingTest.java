@@ -68,6 +68,7 @@ class FailureHandlingTest {
     static void containers(DynamicPropertyRegistry registry) {
         registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
         registry.add("spring.kafka.consumer.group-id", () -> GROUP);
+        registry.add("email-service.consumer-group-prefix", () -> GROUP);
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
@@ -81,6 +82,8 @@ class FailureHandlingTest {
         registry.add("email-service.retry.delay-5m", () -> "200ms");
         registry.add("email-service.retry.delay-1h", () -> "200ms");
         registry.add("email-service.retry.jitter-ratio", () -> "0");
+        registry.add("email-service.protection.minimum-number-of-calls", () -> "1000");
+        registry.add("email-service.protection.sliding-window-size", () -> "1000");
         registry.add("email-service.retry.max-unknown-attempts", () -> "3");
     }
 
@@ -329,7 +332,7 @@ class FailureHandlingTest {
         Properties props = new Properties();
         props.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers());
         try (AdminClient admin = AdminClient.create(props)) {
-            Map<TopicPartition, OffsetAndMetadata> offsets = admin.listConsumerGroupOffsets(GROUP)
+            Map<TopicPartition, OffsetAndMetadata> offsets = admin.listConsumerGroupOffsets(GROUP + "-normal")
                     .partitionsToOffsetAndMetadata()
                     .get(10, TimeUnit.SECONDS);
             long sum = 0L;

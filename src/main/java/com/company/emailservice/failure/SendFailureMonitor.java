@@ -5,11 +5,10 @@ import org.springframework.stereotype.Component;
 /**
  * Told about each classified send failure before the event is retried or dead-lettered.
  *
- * <p>Slice 3 replaces the no-op with a Resilience4j circuit breaker. The breaker
- * counts {@link ClassifiedFailure#circuitBreakerSignal()} and, when every send is
- * failing, pauses the listener so events wait on the main topic. A failure that
- * belongs to one email keeps going to a retry topic. This slice records nothing
- * and pauses nothing.
+ * <p>The circuit breaker does not use this call. {@code ProtectedSend} records the
+ * SMTP exception itself, and only when that exception points at the server. Counting
+ * the same failure here as well would move the breaker twice as fast. The no-op
+ * stays so that call site does not have to change.
  */
 public interface SendFailureMonitor {
 
@@ -20,18 +19,18 @@ public interface SendFailureMonitor {
 }
 
 /**
- * The slice-2 monitor. It keeps the processor's call site stable for slice 3.
+ * Keeps the processor's call site. The breaker records failures in {@code ProtectedSend}.
  */
 @Component
 class NoOpSendFailureMonitor implements SendFailureMonitor {
 
     /**
-     * Does nothing. The flag on the classification is left for the breaker to read.
+     * Does nothing. The breaker already saw this failure inside the send call.
      *
      * @param failure ignored
      */
     @Override
     public void onSendFailure(ClassifiedFailure failure) {
-        // Slice 3 counts circuitBreakerSignal here and may pause the listener.
+        // ProtectedSend records systemic SMTP failures. Recording them again would double-count.
     }
 }

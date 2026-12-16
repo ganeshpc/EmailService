@@ -35,6 +35,9 @@ public final class ScriptedSmtpServer implements AutoCloseable {
     private final List<String> messages = new CopyOnWriteArrayList<>();
     private final ConcurrentLinkedQueue<String> dataReplies = new ConcurrentLinkedQueue<>();
     private final AtomicInteger dropsRemaining = new AtomicInteger();
+    private final AtomicInteger inFlight = new AtomicInteger();
+    private final AtomicInteger maxInFlight = new AtomicInteger();
+    private volatile long holdMillis;
     private final Set<Socket> open = ConcurrentHashMap.newKeySet();
     private volatile String stickyDataReply;
     private volatile String stickyRcptReply;
@@ -77,6 +80,8 @@ public final class ScriptedSmtpServer implements AutoCloseable {
         stickyDataReply = null;
         stickyRcptReply = null;
         dropAll = false;
+        holdMillis = 0;
+        maxInFlight.set(0);
         messages.clear();
     }
 
@@ -139,6 +144,21 @@ public final class ScriptedSmtpServer implements AutoCloseable {
                 // The handler closes it too.
             }
         }
+    }
+
+    /**
+     * Holds each accepted connection for this long before the SMTP greeting, so a
+     * test can count how many sockets are open at once.
+     *
+     * @param millis how long to hold; zero means do not hold
+     */
+    public void holdConnections(long millis) {
+        holdMillis = millis;
+    }
+
+    /** @return the highest number of sockets inside {@link #handle} at the same time */
+    public int maxInFlight() {
+        return maxInFlight.get();
     }
 
     /** @return raw messages accepted with a 250 reply, in arrival order */
@@ -210,7 +230,17 @@ public final class ScriptedSmtpServer implements AutoCloseable {
                 if (command.startsWith("EHLO") || command.startsWith("HELO")) {
                     write(out, "250 localhost");
                 } else if (command.startsWith("MAIL")) {
-                    write(out, "250 2.1.0 ok");
+                    // Count overlapping sends, not idle pooled sockets waiting for the next one.
+                    int now = inFlight.incrementAndGet();
+                    maxInFlight.accumulateAndGet(now, Math::max);
+                    try {
+                        if (holdMillis > 0) {
+                            Thread.sleep(holdMillis);
+                        }
+                        write(out, "250 2.1.0 ok");
+                    } finally {
+                        inFlight.decrementAndGet();
+                    }
                 } else if (command.startsWith("RCPT")) {
                     write(out, stickyRcptReply == null ? "250 2.1.5 ok" : stickyRcptReply);
                 } else if ("DATA".equals(command)) {
@@ -229,7 +259,10 @@ public final class ScriptedSmtpServer implements AutoCloseable {
             }
         } catch (IOException ex) {
             // The client went away, or a test closed the socket to force a connection error.
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
         } finally {
+            inFlight.decrementAndGet();
             open.remove(socket);
         }
     }

@@ -81,12 +81,13 @@ public class RetryListener {
      */
     @KafkaListener(
             id = "email-retry",
+            idIsGroup = false,
             topics = {
                 "${email-service.topics.retry-30s}",
                 "${email-service.topics.retry-5m}",
                 "${email-service.topics.retry-1h}"
             },
-            groupId = "${spring.kafka.consumer.group-id}",
+            groupId = "#{@consumerGroupNames.retry()}",
             containerFactory = "retryKafkaListenerContainerFactory")
     public void onRetry(
             ConsumerRecord<String, String> record,

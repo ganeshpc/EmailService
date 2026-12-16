@@ -11,7 +11,10 @@ import com.company.emailservice.failure.FailureHeaders;
 import com.company.emailservice.failure.FailurePublisher;
 import com.company.emailservice.failure.RetrySchedule;
 import com.company.emailservice.failure.SendFailureMonitor;
-import com.company.emailservice.send.SmtpEmailSender;
+import com.company.emailservice.send.OutboundMail;
+import com.company.emailservice.send.SendPermitUnavailableException;
+import io.github.resilience4j.bulkhead.BulkheadFullException;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import com.company.emailservice.status.Claim;
 import com.company.emailservice.status.SendStatusRepository;
 import java.util.Optional;
@@ -50,7 +53,7 @@ public class EmailEventProcessor {
     private final EmailEventParser parser;
     private final SendStatusRepository statuses;
     private final HtmlBodySanitizer sanitizer;
-    private final SmtpEmailSender sender;
+    private final OutboundMail sender;
     private final FailureClassifier classifier;
     private final FailurePublisher publisher;
     private final RetrySchedule schedule;
@@ -61,18 +64,18 @@ public class EmailEventProcessor {
      * @param parser schema and code-rule validation
      * @param statuses dedupe row and status updates
      * @param sanitizer HTML allow-list applied before send
-     * @param sender pooled SMTP send
+     * @param sender rate limit, breaker and pooled SMTP send
      * @param classifier temporary, permanent, or unknown
      * @param publisher retry and dead-letter publishes
      * @param schedule which retry topic comes next
-     * @param monitor seam for the slice-3 circuit breaker; this slice's monitor does nothing
+     * @param monitor notified after classification; the breaker already recorded the exception
      * @param properties topic names, used when a caller does not pass the source topic
      */
     public EmailEventProcessor(
             EmailEventParser parser,
             SendStatusRepository statuses,
             HtmlBodySanitizer sanitizer,
-            SmtpEmailSender sender,
+            OutboundMail sender,
             FailureClassifier classifier,
             FailurePublisher publisher,
             RetrySchedule schedule,
@@ -132,6 +135,20 @@ public class EmailEventProcessor {
                 incoming.sourceService(),
                 incoming.correlationId());
 
+        // Permit and open-breaker checks happen before the row is inserted. A refusal
+        // is not a send, so there is no status change and the offset stays put.
+        if (incoming.sendable()) {
+            try {
+                sender.ensureCapacity(incoming.content().priority());
+            } catch (CallNotPermittedException | SendPermitUnavailableException | BulkheadFullException ex) {
+                log.info(
+                        "eventId={} not attempted ({}); no status change, offset not committed",
+                        incoming.storageId(),
+                        ex.getClass().getSimpleName());
+                throw ex;
+            }
+        }
+
         Claim claim = statuses.claim(incoming.storageId(), incoming.sourceService(), incoming.correlationId());
         if (claim == Claim.TERMINAL) {
             log.info("eventId={} already terminal; not sending", incoming.storageId());
@@ -151,6 +168,13 @@ public class EmailEventProcessor {
         log.info("eventId={} sending recipients={}", content.eventId(), recipients);
         try {
             sender.send(content, safeHtml);
+        } catch (CallNotPermittedException | SendPermitUnavailableException | BulkheadFullException ex) {
+            // The row, if the claim inserted one, stays PENDING. Do not retry or dead-letter.
+            log.info(
+                    "eventId={} not attempted ({}); offset not committed",
+                    content.eventId(),
+                    ex.getClass().getSimpleName());
+            throw ex;
         } catch (RuntimeException ex) {
             onSendFailure(key, payload, headers, sourceTopic, content.eventId(), ex, acknowledgment);
             return;
@@ -162,8 +186,8 @@ public class EmailEventProcessor {
 
     /**
      * A send threw. Infrastructure failures propagate so the offset stays put.
-     * Anything else is retried or dead-lettered. The monitor is told first so
-     * slice 3 can count the signal before the event leaves the main topic.
+     * Anything else is retried or dead-lettered. The monitor is notified. The
+     * breaker has already counted a systemic failure inside the send call.
      */
     private void onSendFailure(
             String key,

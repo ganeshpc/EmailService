@@ -1,6 +1,8 @@
 package com.company.emailservice;
 
+import com.company.emailservice.config.CapacitySettings;
 import com.company.emailservice.config.EmailServiceProperties;
+import com.company.emailservice.config.ProtectionSettings;
 import com.company.emailservice.config.RetrySettings;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
@@ -14,7 +16,12 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
  * until the process is stopped. Later slices add a status API on top of the same process.
  */
 @SpringBootApplication
-@EnableConfigurationProperties({EmailServiceProperties.class, RetrySettings.class})
+@EnableConfigurationProperties({
+    EmailServiceProperties.class,
+    RetrySettings.class,
+    CapacitySettings.class,
+    ProtectionSettings.class
+})
 public class EmailServiceApplication {
 
     /**

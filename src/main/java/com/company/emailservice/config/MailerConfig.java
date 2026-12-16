@@ -15,8 +15,8 @@ import org.springframework.context.annotation.Configuration;
  * <p>A connection pool keeps a small set of open SMTP connections and lends one out
  * for each send, instead of opening a TCP connection, saying hello, and closing it
  * for every email. The mail server allows 20 connections in total. This process takes
- * {@code email-service.smtp.pool-max-size} of them (default 5). Simple Java Mail's
- * pool checks a connection before use and drops dead ones; {@code pool-idle-timeout}
+ * its static slice from {@link CapacityPlan} (5 at 4 instances, 6 at 3). Simple Java
+ * Mail's pool checks a connection before use and drops dead ones; {@code pool-idle-timeout}
  * also closes idle connections, because the server closes those itself.
  *
  * <p>The {@code batch-module} dependency is what makes the pool real. Without it the
@@ -32,21 +32,38 @@ public class MailerConfig {
     private static final Logger log = LoggerFactory.getLogger(MailerConfig.class);
 
     /**
-     * Builds the pooled mailer from {@link EmailServiceProperties.Smtp}.
+     * Divides the mail server's budget across the configured instance count and logs
+     * both the derived slice and the effective one. The split is static: a dead
+     * instance leaves its share unused until the count in configuration changes.
      *
-     * <p>{@link Mailer} is {@link AutoCloseable}. Spring calls {@code close()} on
-     * shutdown, which releases the connection pool and the mailer's threads.
-     *
-     * @param properties typed configuration, including host, timeouts and pool size
-     * @return a mailer whose connections are reused up to the configured maximum
+     * @param settings totals and optional overrides
+     * @return the rate and pool this process will use
      */
     @Bean
-    public Mailer mailer(EmailServiceProperties properties) {
+    public CapacityPlan capacityPlan(CapacitySettings settings) {
+        CapacityPlan plan = CapacityPlan.from(settings);
+        log.info(
+                "capacity instances={} derivedRate={}/s derivedPool={} effectiveRate={}/s effectivePool={} "
+                        + "(static split of {}/s and {} connections; no shared limiter)",
+                plan.instances(),
+                plan.derivedRate(),
+                plan.derivedConnections(),
+                plan.ratePerSecond(),
+                plan.connections(),
+                settings.getTotalRatePerSecond(),
+                settings.getTotalConnections());
+        return plan;
+    }
+
+    @Bean
+    public Mailer mailer(EmailServiceProperties properties, CapacityPlan plan) {
         EmailServiceProperties.Smtp smtp = properties.smtp;
-        log.info("smtp target {}:{} connectTimeout={}", smtp.host, smtp.port, smtp.connectTimeout);
-        if (smtp.poolMaxSize < 1) {
-            throw new IllegalStateException("email-service.smtp.pool-max-size must be at least 1");
-        }
+        log.info(
+                "smtp target {}:{} connectTimeout={} pool={}",
+                smtp.host,
+                smtp.port,
+                smtp.connectTimeout,
+                plan.connections());
         int connectMs = millis(smtp.connectTimeout, "email-service.smtp.connect-timeout");
         int readMs = millis(smtp.readTimeout, "email-service.smtp.read-timeout");
         int claimMs = millis(smtp.poolClaimTimeout, "email-service.smtp.pool-claim-timeout");
@@ -71,7 +88,7 @@ public class MailerConfig {
         return builder
                 .withTransportStrategy(chosen)
                 .withConnectionPoolCoreSize(0)
-                .withConnectionPoolMaxSize(smtp.poolMaxSize)
+                .withConnectionPoolMaxSize(plan.connections())
                 .withConnectionPoolClaimTimeoutMillis(claimMs)
                 .withConnectionPoolExpireAfterMillis(idleMs)
                 .withProperty("mail.smtp.connectiontimeout", Integer.toString(connectMs))

@@ -21,7 +21,8 @@ import com.company.emailservice.failure.FailureClassifier;
 import com.company.emailservice.failure.FailurePublisher;
 import com.company.emailservice.failure.RetrySchedule;
 import com.company.emailservice.failure.SendFailureMonitor;
-import com.company.emailservice.send.SmtpEmailSender;
+import com.company.emailservice.send.OutboundMail;
+import com.company.emailservice.send.SendPermitUnavailableException;
 import com.company.emailservice.status.Claim;
 import com.company.emailservice.status.SendStatusRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -42,7 +43,7 @@ class EmailEventProcessorTest {
     private static final String EVENT_ID = "offset-order-1";
 
     private SendStatusRepository statuses;
-    private SmtpEmailSender sender;
+    private OutboundMail sender;
     private FailurePublisher publisher;
     private Acknowledgment acknowledgment;
     private EmailEventProcessor processor;
@@ -54,7 +55,7 @@ class EmailEventProcessorTest {
     @BeforeEach
     void setUp() {
         statuses = mock(SendStatusRepository.class);
-        sender = mock(SmtpEmailSender.class);
+        sender = mock(OutboundMail.class);
         publisher = mock(FailurePublisher.class);
         acknowledgment = mock(Acknowledgment.class);
         EmailServiceProperties properties = new EmailServiceProperties();
@@ -162,6 +163,26 @@ class EmailEventProcessorTest {
         order.verify(statuses).markFailed(eq(EVENT_ID), anyString());
         order.verify(acknowledgment).acknowledge();
         verify(sender, never()).send(any(), anyString());
+    }
+
+    /**
+     * Scenario: the rate limiter does not grant a permit.
+     * Expected: the status row is not inserted, nothing is published, and the offset
+     * is not acknowledged. The event stays on the topic.
+     */
+    @Test
+    void permitTimeoutDoesNotChangeStatusOrPublish() {
+        org.mockito.Mockito.doThrow(new SendPermitUnavailableException("no permit"))
+                .when(sender)
+                .ensureCapacity(any());
+
+        assertThatThrownBy(() -> processor.process(EVENT_ID, validEvent(), acknowledgment))
+                .isInstanceOf(SendPermitUnavailableException.class);
+
+        verify(statuses, never()).claim(anyString(), anyString(), any());
+        verify(acknowledgment, never()).acknowledge();
+        verify(publisher, never()).publishRetry(any(), any(), any(), anyInt(), any(), any());
+        verify(publisher, never()).publishDeadLetter(any(), any(), anyInt(), any(), any());
     }
 
     /**

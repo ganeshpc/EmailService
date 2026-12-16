@@ -32,22 +32,24 @@ import org.springframework.util.backoff.FixedBackOff;
 public class KafkaConsumerConfig {
 
     /**
-     * Builds the factory the normal-topic {@code @KafkaListener} uses by default.
-     *
-     * <p>One consumer thread is enough for this slice. The topic still has many
-     * partitions, so a later slice can raise the thread count without recreating it.
+     * Builds the factory the normal-topic listener uses. Thread count comes from
+     * configuration and should stay at or below the partition count.
      *
      * @param consumerFactory Spring Boot's factory, already wired to the bootstrap
-     *     servers, group id and string deserializers from configuration
+     *     servers and the string deserializers
+     * @param protection normal-topic thread count
      * @return the listener factory for {@code email.events.normal}
      */
     @Bean
     public ConcurrentKafkaListenerContainerFactory<String, String> kafkaListenerContainerFactory(
-            ConsumerFactory<String, String> consumerFactory) {
+            ConsumerFactory<String, String> consumerFactory, ProtectionSettings protection) {
+        if (protection.getListenerConcurrency() < 1) {
+            throw new IllegalStateException("email-service.protection.listener-concurrency must be at least 1");
+        }
         ConcurrentKafkaListenerContainerFactory<String, String> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(consumerFactory);
-        factory.setConcurrency(1);
+        factory.setConcurrency(protection.getListenerConcurrency());
         manualCommits(factory);
         return factory;
     }

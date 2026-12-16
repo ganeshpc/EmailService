@@ -2,7 +2,7 @@
 
 Other services publish an email event to Kafka. This service validates it, sends it through the company mail server, and records whether the send worked. Publishers own consent and unsubscribes. This service does not look up users.
 
-This repository is slices 1 and 2 of the design in `docs/design.md`: full-content mail on the normal topic, with dedupe, a status row, and failure handling (retry topics and a dead letter topic). Template rendering, attachments, the circuit breaker, the rate limiter, the status API, tracing and the high-priority consumer are not built yet. The project layout and the local stack already have a place for them.
+This repository is slices 1 to 3 of the design in `docs/design.md`: full-content mail on the normal topic, with dedupe, retries, a dead letter topic, a per-instance rate limit and a circuit breaker that pauses the main listener. Template rendering, attachments, the status API, tracing and the high-priority consumer are not built yet. The project layout and the local stack already have a place for them.
 
 ## Architecture
 
@@ -69,7 +69,7 @@ The dead letter topic is for the team to inspect and replay. Nothing consumes it
 
 A crash after the broker has the retry or dead-letter record and before the offset commit can publish a second copy. That is visible. The service does not drop the event, and it does not dead-letter an event when the database or Kafka publish failed.
 
-The circuit breaker is not built yet. Each send failure is classified with a flag, `circuitBreakerSignal`, that slice 3 will count. When every send is failing, that slice pauses the listener and leaves events on the main topic. One bad address does not raise the flag.
+Each send failure is classified with a flag, `circuitBreakerSignal`. The breaker in [Protection](#protection) counts only the failures that raise it. When the mail server is failing every send, the main listener pauses and later events stay on the main topic. One bad address does not raise the flag.
 
 Headers:
 
@@ -92,6 +92,67 @@ scripts/read-topic email.dlt
 ```
 
 Retry settings live under `email-service.retry` in `application.yml`. Defaults: `delay-30s` 30 seconds, `delay-5m` 5 minutes, `delay-1h` 1 hour, `jitter-ratio` 0.2, `max-unknown-attempts` 3.
+
+## Protection
+
+The mail server allows 50 emails per second and 20 SMTP connections, for the whole service. The task count is fixed at 3 or 4, with no autoscaling, so each process takes a static slice: `total / instances`, rounded down.
+
+| Instances | Emails per second | SMTP connections |
+| --- | --- | --- |
+| 4 | 12 | 5 |
+| 3 | 16 | 6 |
+
+There is no shared Redis limiter. If an instance dies, its slice sits unused until the instance count in configuration changes. Set `email-service.capacity.rate-per-second` or `email-service.capacity.connections` to override one number. Startup logs both the derived slice and the effective one.
+
+The normal listener and the retry listener use different consumer groups, `{prefix}-normal` and `{prefix}-retry`. The prefix (`email-service.consumer-group-prefix`, default `email-service`) is the only group setting. Slice 8 adds `{prefix}-high`. Sharing one group made either container's start rebalance the other.
+
+### Rate limiter
+
+Just before SMTP, the send takes one permit. Resilience4j refills a fixed count at the start of each second and does not save unused permits. A classic token bucket would add permits steadily and allow a saved burst. This is that idea with a stricter refill: at most `rate` sends begin in any one second. A caller waits up to `email-service.protection.permit-timeout` (default 1 second). If no permit arrives, the event is left uncommitted. That is not a send failure, so it does not go to a retry topic or the dead letter topic, and no status row is written. Kafka delivers it again. Slice 8 will let high priority take permits first. The call already passes the priority.
+
+A bulkhead caps concurrent SMTP calls at the pool size, and the Simple Java Mail pool uses that same number. Listener concurrency (`email-service.protection.listener-concurrency`, default 1) is how many threads read `email.events.normal`. Keep it at or below that topic's partition count (12 in the local stack). Extra threads still share the one pool.
+
+### Circuit breaker
+
+```mermaid
+stateDiagram-v2
+  [*] --> Closed
+  Closed --> Open: systemic failures reach the threshold
+  Open --> HalfOpen: open wait elapses
+  HalfOpen --> Closed: the one test email is accepted
+  HalfOpen --> Open: the test email fails
+```
+
+Closed is normal sending. The breaker counts only failures that point at the server: connection errors, timeouts, and generic 4xx or 5xx. A rejected recipient, a bad event, and a template error do not count. Open means calls are refused before SMTP, and the main listener is paused so events wait in `email.events.normal`. The retry listener keeps running. Half-open lets one test email through (default every 30 seconds, `open-wait`). Success closes the breaker and the listener resumes. Failure opens it again.
+
+The window is the last 10 calls (`sliding-window-size`). The breaker will not open before 3 calls (`minimum-number-of-calls`). Three systemic failures in a row are a 100 percent failure rate, which is above the 50 percent threshold, so the breaker opens on the third. Those three were real attempts: a generic 5xx is dead-lettered, a connection error goes to a retry topic. Replay the dead-lettered ones from `email.dlt` after the server recovers. A 5xx that hits every email is treated as the server being down, so it does open the breaker. The same 5xx aimed at one rejected recipient does not.
+
+A permit timeout and a call the breaker refuses (`CallNotPermittedException`) are not send failures. The offset is not committed.
+
+When the health endpoint arrives in slice 7, an open breaker must not mark it DOWN. ECS would replace the task during a mail outage, and the replacement would fail the same way. The process is up. An open breaker is an alert, not a failed health check.
+
+### Watch the breaker locally
+
+Stop Mailpit, then publish several events (five is enough; the third systemic failure opens the breaker and later ones stay on the topic):
+
+```bash
+docker compose stop mailpit
+scripts/publish samples/full-content-valid.json
+```
+
+Use a new event id for each publish. The log shows `circuit breaker CLOSED_TO_OPEN` and `pausing the main listener`. Lag on the normal group is the events still waiting:
+
+```bash
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server localhost:9092 --describe --group email-service-normal
+```
+
+Start Mailpit. Within about 30 seconds the log shows the breaker leaving OPEN, the listener resuming, and the waiting mail arriving. Events that were already attempted can arrive via `email.retry.30s`. Each event ends as one Mailpit message and a `SENT` row.
+
+```bash
+docker compose start mailpit
+curl -s localhost:8025/api/v1/messages
+```
 
 ## Local setup
 
@@ -164,11 +225,11 @@ Tests start their own Kafka and Postgres with Testcontainers. Delivery tests use
 
 ```
 src/main/java/com/company/emailservice/
-  config/          typed settings, Kafka commits, SMTP pool
+  config/          typed settings, Kafka commits, SMTP pool, capacity split
   event/           schema validation, code rules, HTML sanitizing
   failure/         classification, retry topics, dead letter topic
   status/          send_status row and the dedupe insert
-  send/            Simple Java Mail
+  send/            SMTP, rate limiter, bulkhead, circuit breaker
   consumer/        normal-topic listener and the per-event flow
 src/main/resources/schemas/email-event.schema.json
 src/main/resources/db/migration/   Flyway. Templates table comes with the template slice.
@@ -186,4 +247,4 @@ Packages are by feature, not by layer. The base package is `com.company.emailser
 
 Topic names, limits, timeouts, SMTP settings and retry delays are `email-service.*` in `application.yml`. Defaults match the design table. The `local` profile points at the compose ports on localhost. The producer uses `acks=all` and idempotence, and gives up a metadata wait after 10 seconds so a down broker redelivers the event instead of pinning the listener.
 
-The HTML body limit is 500 KB measured as 512000 bytes (`500 * 1024`). Connect timeout defaults to 5 seconds and read timeout to 10 seconds; the design requires the timeouts and does not pick the numbers. The pool maximum defaults to 5 connections, the 20-connection server cap split across the planned 4 instances.
+The HTML body limit is 500 KB measured as 512000 bytes (`500 * 1024`). Connect timeout defaults to 5 seconds and read timeout to 10 seconds; the design requires the timeouts and does not pick the numbers. Each instance's SMTP pool is the capacity split: 5 connections when four instances share the server's 20. The pool size is set by `email-service.capacity` (see "Protection").

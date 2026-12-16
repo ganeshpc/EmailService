@@ -195,12 +195,6 @@ public class EmailServiceProperties {
          */
         public String fromAddress = "notification@companyname.com";
 
-        /**
-         * Most SMTP connections this process may hold. Default 5, which is the
-         * 20-connection server cap split across the planned 4 instances. A later slice
-         * divides by the configured instance count. Unit: connections.
-         */
-        public int poolMaxSize = 5;
 
         /**
          * How long a new TCP connection may take. Default 5 seconds. A hung connect
@@ -252,9 +246,6 @@ public class EmailServiceProperties {
         /** @param fromAddress default From address from configuration */
         public void setFromAddress(String fromAddress) { this.fromAddress = fromAddress; }
         /** @return the maximum pooled SMTP connections for this process */
-        public int getPoolMaxSize() { return poolMaxSize; }
-        /** @param poolMaxSize pool cap from configuration, in connections */
-        public void setPoolMaxSize(int poolMaxSize) { this.poolMaxSize = poolMaxSize; }
         /** @return the TCP connect timeout */
         public Duration getConnectTimeout() { return connectTimeout; }
         /** @param connectTimeout connect timeout from configuration */

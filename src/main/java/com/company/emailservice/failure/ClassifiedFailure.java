@@ -8,7 +8,8 @@ package com.company.emailservice.failure;
  * every send is failing, pause the listener instead of retrying each message. A
  * rejected recipient is one bad address, so it does not raise the signal. A 5xx
  * that hits every email does: the design treats that pattern as the mail server
- * being down. This slice only sets the flag. It does not pause anything.
+ * being down. {@code ProtectedSend} counts the flag and pauses the main listener when
+ * the breaker opens. A rejected recipient does not raise the flag.
  *
  * @param bucket temporary, permanent, or unknown
  * @param kind which table row matched

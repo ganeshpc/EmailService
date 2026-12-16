@@ -82,6 +82,8 @@ class EmailDeliveryTest {
         registry.add("email-service.smtp.host", () -> "127.0.0.1");
         registry.add("email-service.smtp.port", () -> Integer.toString(GREEN_MAIL.getSmtp().getPort()));
         registry.add("email-service.smtp.transport", () -> "SMTP");
+        registry.add("email-service.protection.minimum-number-of-calls", () -> "1000");
+        registry.add("email-service.protection.sliding-window-size", () -> "1000");
     }
 
     @Autowired
@@ -251,7 +253,7 @@ class EmailDeliveryTest {
         Properties props = new Properties();
         props.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers());
         try (AdminClient admin = AdminClient.create(props)) {
-            Map<TopicPartition, OffsetAndMetadata> offsets = admin.listConsumerGroupOffsets("email-service")
+            Map<TopicPartition, OffsetAndMetadata> offsets = admin.listConsumerGroupOffsets("email-service-normal")
                     .partitionsToOffsetAndMetadata()
                     .get(10, TimeUnit.SECONDS);
             long sum = 0L;

@@ -34,6 +34,9 @@ spring:
     enabled: true
 
 email-service:
+  # One prefix. Listeners append -normal, -retry and (slice 8) -high.
+  # The task role allows this prefix with a wildcard.
+  consumer-group-prefix: email-service
   topics:
     normal: email.events.normal
     high: email.events.high
@@ -56,8 +59,6 @@ email-service:
     # Plain SMTP. Mailpit and GreenMail do not speak TLS. Set SMTP_TLS or SMTPS for a real server.
     transport: SMTP
     from-address: notification@companyname.com
-    # 20 connections in total, split across the planned 4 instances. Slice 3 wires the split.
-    pool-max-size: 5
     connect-timeout: 5s
     read-timeout: 10s
     pool-claim-timeout: 10s
@@ -71,3 +72,19 @@ email-service:
     delay-1h: 1h
     jitter-ratio: 0.2
     max-unknown-attempts: 3
+  capacity:
+    # Static split. 4 instances: 12 emails/s and 5 connections. 3 instances: 16 and 6.
+    instances: 4
+    total-rate-per-second: 50
+    total-connections: 20
+  protection:
+    # Wait for a permit. Giving up leaves the event uncommitted. Unit: a duration.
+    permit-timeout: 1s
+    # Threads reading email.events.normal. Stay at or below that topic's partition count (12 locally).
+    listener-concurrency: 1
+    # Percent of the sliding window. Three systemic failures in a row open the breaker.
+    failure-rate-threshold: 50
+    sliding-window-size: 10
+    minimum-number-of-calls: 3
+    open-wait: 30s
+    half-open-calls: 1

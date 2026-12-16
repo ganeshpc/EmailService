@@ -8,12 +8,10 @@ import org.springframework.stereotype.Component;
 /**
  * Reads the normal-priority topic and hands each message to the processor.
  *
- * <p>The consumer group ({@code spring.kafka.consumer.group-id}, default
- * {@code email-service}) is the name Kafka uses to remember our offsets. Every
- * instance with that group id shares the partitions of {@code email.events.normal}.
- * One partition is read by one instance at a time, in order. Email order does not
- * matter, but the event id is the message key so a redelivery stays on the same
- * partition and meets the same status row.
+ * <p>The group id is {@code <prefix>-normal} from {@link com.company.emailservice.config.ConsumerGroupNames}.
+ * It is not the retry listener's group. Sharing one group made every container
+ * start rebalance the other. Instances with this group id share the partitions of
+ * {@code email.events.normal}. One partition is read by one instance at a time.
  *
  * <p>This class does not acknowledge. The processor does, and only after the status
  * row has been updated and any retry or dead-letter publish has been acknowledged.
@@ -42,8 +40,10 @@ public class NormalPriorityListener {
      * @param acknowledgment handle the processor uses to commit the offset
      */
     @KafkaListener(
+            id = "email-normal",
+            idIsGroup = false,
             topics = "${email-service.topics.normal}",
-            groupId = "${spring.kafka.consumer.group-id}")
+            groupId = "#{@consumerGroupNames.normal()}")
     public void onNormalEvent(ConsumerRecord<String, String> record, Acknowledgment acknowledgment) {
         processor.process(record.key(), record.value(), record.topic(), record.headers(), acknowledgment);
     }
