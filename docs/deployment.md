@@ -63,7 +63,7 @@ TLS ends at API Gateway. The hop from the gateway to the load balancer is HTTP i
 
 ## Why the task count is fixed
 
-The mail server allows 50 emails per second and 20 concurrent SMTP connections, for the whole service. Each task has its own limiter and its own connection pool, and the budget is divided by the task count. At 4 tasks that is about 12 emails per second and 5 connections each. At 3 tasks it is about 16 emails per second and about 6 connections each. The count is passed to the process as `EMAIL_INSTANCE_COUNT`.
+The mail server allows 50 emails per second and 20 concurrent SMTP connections, for the whole service. Each task has its own limiter and its own connection pool, and the budget is divided by the task count. At 4 tasks that is about 12 emails per second and 5 connections each. At 3 tasks it is about 16 emails per second and about 6 connections each. The count is passed to the process as `EMAILSERVICE_CAPACITY_INSTANCES`.
 
 If the service scaled itself, a new task would still be configured for the old slice and the fleet would go over 50 per second, or a removed task would leave capacity unused until someone edited the config. `desired_count` is therefore validated to 3 or 4, and there is no autoscaling resource.
 
@@ -120,24 +120,34 @@ Partition counts follow the design. A partition is read by one task at a time in
 
 | Topic | Default name | Partitions | Retention | Who produces | Who consumes |
 | --- | --- | --- | --- | --- | --- |
-| Main, normal priority | `email.normal` | 12, up to 24 later | 30 days | Publishing services, and this service when a retry returns to the main topic | This service |
-| Main, high priority | `email.high` | 6 | 30 days | Publishers who are allowed to send high priority mail, and this service when a retry returns | This service |
+| Main, normal priority | `email.events.normal` | 12, up to 24 later | 30 days | Publishing services, and this service when a retry returns to the main topic | This service, group `<prefix>-normal` |
+| Main, high priority | `email.events.high` | 6 | 30 days | Publishers who are allowed to send high priority mail, and this service when a retry returns | This service, group `<prefix>-high` |
 | Retry, 30 seconds | `email.retry.30s` | 6 | 30 days | This service | This service |
 | Retry, 5 minutes | `email.retry.5m` | 6 | 30 days | This service | This service |
 | Retry, 1 hour | `email.retry.1h` | 6 | 30 days | This service | This service |
-| Dead letter | `email.dead-letter` | 3 | 30 days | This service, after a permanent failure or the last retry | People inspecting and replaying. Not a steady-state consumer |
+| Dead letter | `email.dlt` | 3 | 30 days | This service, after a permanent failure or the last retry | People inspecting and replaying. Not a steady-state consumer |
 
 High priority is a separate topic so OTP and password-reset mail is not stuck behind bulk mail. The three retry topics are shared by both priorities. When a delay has passed, the event is written back to the main topic that matches its priority. The dead letter topic is how the team sees events that will not be retried. Publishers learn about failures by polling the status API, not from a status topic.
 
 Names are `var.kafka_topic_names`. Change them there if the platform uses different names, and keep the IAM policy and the task environment on that same variable.
 
-The service uses more than one consumer group: one for each main topic, and others for the retry consumers. The exact names are not final. `kafka_consumer_group` is a prefix (default `email-service`). When MSK IAM auth is on, the task role may use every group whose name starts with that prefix, for example `email-service-normal` or `email-service-retry-30s`. The task receives the prefix as `KAFKA_CONSUMER_GROUP`.
+The service uses three consumer groups, built from `kafka_consumer_group` (default `email-service`): `<prefix>-normal`, `<prefix>-high` and `<prefix>-retry`. The retry group reads all three retry topics. When `enable_msk_iam_auth` is true, the task gets `EMAILSERVICE_KAFKA_AUTH=msk-iam` and the task role may use every group whose name starts with that prefix. The role may also describe those groups and topics and read their end offsets, because the lag probe's admin client does. The producer is idempotent, so the role has `kafka-cluster:WriteDataIdempotently` on the cluster and transactional-id access, which MSK requires for that producer even though this service does not open a Kafka transaction. Property names and the rest of the client settings are in [configuration.md](configuration.md).
 
 ## Attachments
 
 Publishers upload to one shared bucket. The object key starts with the publishing service name (`order-service/invoice.pdf`). The event carries the bucket, the key, the file name, the content type and the size. This service streams the object with its task role and does not hold an access key.
 
 `attachment_publishers` is an optional map of service name to IAM role ARN. Each listed role may write only under its own prefix. Leave the map empty when those grants live in the publishers' own stacks. The bucket policy also denies requests that are not on HTTPS. Objects expire after 30 days. Public access is blocked.
+
+## Task environment
+
+Every name the service binds is in [configuration.md](configuration.md). This module sets the ones that have to match a resource it creates, and leaves the rest at the service defaults.
+
+The operator sets `SPRING_KAFKA_BOOTSTRAPSERVERS`, `EMAILSERVICE_SMTP_HOST`, `EMAILSERVICE_SMTP_USERNAME` and `MANAGEMENT_OTLP_TRACING_ENDPOINT` in `app_environment`. The mail password is `EMAILSERVICE_SMTP_PASSWORD` and the database password is `SPRING_DATASOURCE_PASSWORD`, both injected from Secrets Manager. The API Gateway audience list and `EMAILSERVICE_SECURITY_AUDIENCE` are the same single value (`jwt_audience`). Port 587 selects `SMTP_TLS`. Port 465 selects `SMTPS`.
+
+The task listens on 8080 and 8081. The load balancer and the VPC link use 8080 only, and the health check is `GET /actuator/health`. Port 8081 is Prometheus. Production does not scrape it. `prometheus_scraper_cidr_blocks` defaults to empty, so the task security group does not accept 8081 from anywhere. Metrics for the alarms go to CloudWatch because the task sets `MANAGEMENT_CLOUDWATCH_METRICS_EXPORT_ENABLED=true`.
+
+Left at the service defaults, on purpose: listener shutdown 45s, lifecycle shutdown phase 50s (the ECS stop timeout stays 60s so that phase can finish), graceful HTTP shutdown, listener concurrency 1, the `service_name` claim, retention 30d. Do not set an S3 endpoint or access key, and do not set an SNS endpoint or key. Empty values are what make the task role the credential.
 
 ## Alarms and Microsoft Teams
 
@@ -147,13 +157,13 @@ The alarm topic is `alerts_topic_arn`. CloudWatch publishes the alarms below. Th
 | --- | --- |
 | Running tasks | Container Insights `RunningTaskCount` below `desired_count`. |
 | Load balancer 5xx | Sum of load-balancer 5xx and target 5xx in one minute. |
-| Circuit breaker | App metric, 1 means the mail circuit breaker is open. |
-| Dead letter | Per-minute count of events dead-lettered in that minute. Maximum over 60 seconds above zero. Micrometer's CloudWatch registry publishes counters as deltas. A cumulative total would leave the alarm on after the first event. |
-| Failure rate | App metric, alarm at or above `failure_rate_threshold_percent` (default 10). The design says to retune this after real traffic. |
+| Circuit breaker | `email.circuit.breaker.open.value`, dimension `breaker=smtp`. Maximum `>= 1`. Maximum, because any one task at 1 means that task has paused sending. |
+| Dead letter | `email.dlt.count`, no dimensions. Sum over 60 seconds `> 0`. Sum, because each task publishes its own per-step delta and the alarm should count all of them. A cumulative total would never clear. |
+| Failure rate | `email.send.failure.rate.value`, no dimensions. Maximum at or above `failure_rate_threshold_percent` (default 10) for five minutes. Each sample is one task's own last-60-second percent. Maximum is the worst task. Average would hide one task at 100 percent. |
 
-The three app alarms use `app_metrics_namespace`, the metric name variables, and `app_metric_dimensions`. Micrometer does not arrive in CloudWatch by itself. The Java service, or a collector in front of it, has to publish those names. Until it does, missing data is not treated as a failure, or a new service would alarm before the first point. The task role may call `cloudwatch:PutMetricData` only in that namespace.
+The namespace is `app_metrics_namespace` (default `email-service`), the same value as `MANAGEMENT_CLOUDWATCH_METRICS_EXPORT_NAMESPACE`. The task role may call `cloudwatch:PutMetricData` only in that namespace. Missing data is not a breach, so a new service does not alarm before the first point.
 
-Consumer lag is an alert in the design and is not an alarm in this module. Whether that number comes from MSK or from the app is still open, so there is no metric name to bind to.
+Consumer lag is published by the service (`email.consumer.lag` and `email.retry.depth`) and is not a CloudWatch alarm here. The design named lag as an alert and did not fix a threshold.
 
 Teams is not wired unless you opt in. Two AWS-side options, neither of which needs a Java change:
 
@@ -162,7 +172,7 @@ Teams is not wired unless you opt in. Two AWS-side options, neither of which nee
 
 ## How to deploy
 
-The image is built from the Java service checkout, not from this repository. The image must contain `curl`, because the container health check calls `curl` against `/actuator/health`. The load balancer checks the same path itself and does not need `curl`. That health endpoint must stay up when the mail circuit breaker is open. If it goes down, ECS will replace tasks during a mail outage instead of leaving them paused.
+The image is built from the Java service checkout, not from this repository. It contains `curl`. The container health check and the load balancer both call `GET /actuator/health` on port 8080. That endpoint stays up when the mail circuit breaker is open, so ECS does not replace tasks during a mail outage. Port 8081 is not on the load balancer.
 
 1. Copy `infra/terraform/example.tfvars` to `infra/terraform/terraform.tfvars` and replace the placeholders. `terraform.tfvars` is gitignored.
 2. For a real deploy, uncomment the S3 backend in `infra/terraform/versions.tf` and point it at a state bucket this account owns. State holds resource ids and secret ARNs. Do not commit state.
@@ -215,21 +225,20 @@ From the design, still unresolved:
 
 - Kafka is believed to be Amazon MSK. The platform team still has to confirm that, confirm whether authentication is IAM or a username and password, and say who creates the topics and who grants publisher write, including write on the high priority topic.
 - The API Gateway authorizer type is not confirmed (JWT or Lambda), nor which token claim carries the calling service name. This module uses a JWT authorizer and a VPC link to the internal load balancer. The claim is enforced in the service, not in Terraform. Replacing the authorizer is an edit to `apigateway.tf`, not a change to the task.
-- Whether the mail server restricts the From address. A rejection would be a permanent failure in the app. The placeholder From domain `notification@companyname.com` still has to be replaced with the real domain. That value is application configuration, not a Terraform resource.
+- Whether the mail server restricts the From address. A rejection would be a permanent failure in the app. Replace `smtp_from_address` (`notification@companyname.com`) with the real company address.
 - The event JSON schema still has to be shared with publishing teams.
 
 Also required before apply, from this module:
 
 - An existing VPC, private subnets in two Availability Zones, and NAT or the VPC endpoints listed above.
 - A real JWT issuer and audience.
-- The mail server CIDR and port, and the hostname in `app_environment`.
+- The mail server CIDR, port 587 or 465, and `EMAILSERVICE_SMTP_HOST` plus `EMAILSERVICE_SMTP_USERNAME` in `app_environment`.
 - A Postgres engine version the region actually offers. The default `16` may need a full minor version.
 - The container image, `curl`, and a health endpoint that does not report down solely because SMTP is down.
 - The mail password written into the secret outside Terraform.
 - The six topics, and broker security group ingress.
-- Agreement on the Spring property names. The names this module writes are listed in `locals.tf`.
 - A decision on Teams (Chatbot, after the console authorization, or a webhook).
-- Someone to publish the three Micrometer metrics into the configured CloudWatch namespace, or the app alarms will sit idle.
+- `enable_msk_iam_auth` once the platform confirms IAM. Until then the service speaks plaintext Kafka and the MSK policy is absent. SASL/SCRAM, if chosen instead, is three environment variables in [configuration.md](configuration.md) and is not wired here.
 
 ## Reading the Terraform
 

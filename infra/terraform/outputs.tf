@@ -13,7 +13,7 @@ output "ecs_cluster_name" {
 }
 
 output "ecs_service_name" {
-  description = "Fargate service name. Desired count is fixed; do not scale it by hand without changing EMAIL_INSTANCE_COUNT."
+  description = "Fargate service name. Desired count is fixed. The task reads it as EMAILSERVICE_CAPACITY_INSTANCES."
   value       = aws_ecs_service.service.name
 }
 

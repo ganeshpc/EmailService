@@ -24,11 +24,24 @@ resource "aws_security_group" "service" {
 
 resource "aws_vpc_security_group_ingress_rule" "service_from_alb" {
   security_group_id            = aws_security_group.service.id
-  description                  = "Requests and health checks from the internal load balancer only."
+  description                  = "API and actuator health from the internal load balancer only. Port 8081 is not included."
   referenced_security_group_id = aws_security_group.alb.id
   ip_protocol                  = "tcp"
   from_port                    = var.container_port
   to_port                      = var.container_port
+}
+
+# Production publishes metrics to CloudWatch and leaves this empty, so nothing
+# in the VPC, including the load balancer and the VPC link, can open 8081.
+resource "aws_vpc_security_group_ingress_rule" "service_prometheus" {
+  for_each = toset(var.prometheus_scraper_cidr_blocks)
+
+  security_group_id = aws_security_group.service.id
+  description       = "Prometheus scrape of the metrics port. Not used by the API load balancer."
+  cidr_ipv4         = each.value
+  ip_protocol       = "tcp"
+  from_port         = local.metrics_port
+  to_port           = local.metrics_port
 }
 
 resource "aws_vpc_security_group_egress_rule" "service_to_rds" {

@@ -116,11 +116,15 @@ resource "aws_iam_role_policy" "task" {
   policy = data.aws_iam_policy_document.task.json
 }
 
-# MSK IAM auth. Created only when the platform has confirmed it. The service
-# consumes the two main topics and the three retry topics, and produces to the
-# retry topics, back to the matching main topic, and to the dead letter topic.
-# Read on the dead letter topic is included so a replay using this same role can
-# see those events.
+# MSK IAM auth. Created only when enable_msk_iam_auth is true, which also sets
+# EMAILSERVICE_KAFKA_AUTH=msk-iam. The service consumes both main topics and the
+# three retry topics, and produces to the retry topics, back to both main topics,
+# and to the dead letter topic. The producer sets enable.idempotence, so Kafka
+# 2.8+ needs WriteDataIdempotently on the cluster (MSK IAM does not imply it
+# from WriteData on a named topic). The lag probe's admin client calls
+# describeTopics (DescribeTopic), listOffsets (ReadData, the READ ACL) and
+# listConsumerGroupOffsets (DescribeGroup). Groups are <prefix>-normal,
+# <prefix>-high and <prefix>-retry.
 data "aws_iam_policy_document" "task_msk" {
   count = var.enable_msk_iam_auth ? 1 : 0
 
@@ -129,6 +133,8 @@ data "aws_iam_policy_document" "task_msk" {
     actions = [
       "kafka-cluster:Connect",
       "kafka-cluster:DescribeCluster",
+      # Idempotent produce. Cluster resource, not a topic. See the MSK IAM guide.
+      "kafka-cluster:WriteDataIdempotently",
     ]
     resources = [var.msk_cluster_arn]
   }
@@ -143,9 +149,17 @@ data "aws_iam_policy_document" "task_msk" {
     resources = [for topic in local.kafka_topics : "${local.msk_topic_arn_prefix}/${topic}"]
   }
 
-  # The service uses more than one consumer group: one for each main topic and
-  # one for the retry consumers. The exact names are not final, so the grant is
-  # every group whose name starts with var.kafka_consumer_group.
+  # Idempotent writes also need transactional-id access on MSK, even though this
+  # service does not open a Kafka transaction. The id is chosen by the client.
+  statement {
+    sid = "IdempotentProducerTransactionalId"
+    actions = [
+      "kafka-cluster:DescribeTransactionalId",
+      "kafka-cluster:AlterTransactionalId",
+    ]
+    resources = ["${local.msk_transactional_id_arn_prefix}/*"]
+  }
+
   statement {
     sid = "UseConsumerGroup"
     actions = [

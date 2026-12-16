@@ -1,7 +1,7 @@
 # Fargate service for the email sender. The task count is fixed at 3 or 4.
 # Each task has its own rate limiter and its own SMTP pool, sized by dividing
 # the mail server's 50 emails/second and 20 connections by desired_count. That
-# number is passed in as EMAIL_INSTANCE_COUNT. Autoscaling is intentionally
+# number is passed in as EMAILSERVICE_CAPACITY_INSTANCES. Autoscaling is intentionally
 # absent: a new task would not know to take a smaller slice, and the fleet
 # would exceed the mail server.
 
@@ -55,14 +55,24 @@ resource "aws_ecs_task_definition" "service" {
       image     = "${aws_ecr_repository.service.repository_url}:${var.image_tag}"
       essential = true
 
-      # ECS sends SIGTERM, then SIGKILL after this many seconds. The app should
-      # finish the email it is sending and commit the Kafka offset before it exits.
+      # ECS sends SIGTERM, then SIGKILL after this many seconds. The service
+      # finishes the in-flight email inside 50s (spring.lifecycle.timeout-per-shutdown-phase,
+      # which covers the 45s listener shutdown). 60s leaves that phase room to
+      # exit before SIGKILL. The app defaults are left in place. See docs/configuration.md.
       stopTimeout = 60
 
+      # 8080 is the API and /actuator/health. 8081 is Prometheus only.
+      # The load balancer target group and its security group use 8080.
+      # 8081 is closed unless prometheus_scraper_cidr_blocks is set.
       portMappings = [
         {
           containerPort = var.container_port
           hostPort      = var.container_port
+          protocol      = "tcp"
+        },
+        {
+          containerPort = local.metrics_port
+          hostPort      = local.metrics_port
           protocol      = "tcp"
         }
       ]

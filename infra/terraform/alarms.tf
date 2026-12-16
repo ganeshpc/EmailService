@@ -124,17 +124,15 @@ resource "aws_cloudwatch_metric_alarm" "alb_5xx" {
   }
 }
 
-# The next three alarms watch metrics the app must publish to CloudWatch.
-# The intended source is Micrometer's CloudWatch registry, which publishes
-# counters as per-step deltas. They use the namespace, names and dimensions
-# from variables. Until something publishes those metrics, missing data is not
-# a breach, or a new service would alarm before the first point. Consumer lag
-# is a design alert and is not alarmed here: the metric source (MSK or the
-# app) is not settled.
+# The task sets MANAGEMENT_CLOUDWATCH_METRICS_EXPORT_ENABLED=true and publishes
+# into app_metrics_namespace. Three or four tasks write the same metric names
+# with no instance dimension, so each statistic is across tasks.
+# Consumer lag is still not an alarm: the probe is a gauge with a topic tag,
+# and the design alarm was never given a threshold.
 
 resource "aws_cloudwatch_metric_alarm" "circuit_breaker_open" {
   alarm_name          = "${local.name}-circuit-breaker-open"
-  alarm_description   = "The mail circuit breaker is open. The listener should be paused and the mail server treated as down."
+  alarm_description   = "The SMTP circuit breaker is open on at least one task. Maximum is used because any task at 1 means mail sending is paused there."
   namespace           = var.app_metrics_namespace
   metric_name         = var.metric_circuit_breaker_open_name
   comparison_operator = "GreaterThanOrEqualToThreshold"
@@ -145,33 +143,39 @@ resource "aws_cloudwatch_metric_alarm" "circuit_breaker_open" {
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
   ok_actions          = [aws_sns_topic.alerts.arn]
-  dimensions          = length(var.app_metric_dimensions) == 0 ? null : var.app_metric_dimensions
+
+  # The gauge is tagged breaker=smtp. The other two alarm metrics have no dimensions.
+  dimensions = {
+    breaker = "smtp"
+  }
 }
 
-# Maximum over 60 seconds, alarm when that is above zero. That matches a
-# per-period count (events dead-lettered in that minute). Micrometer's
-# CloudWatch registry publishes counters as those deltas. A cumulative total
-# would stay above zero forever after the first event, so this alarm would
-# never return to OK.
+# Sum, not Maximum. Each task publishes its own per-step delta of email.dlt
+# under the same name and with no dimension. Sum across those samples is the
+# number of events dead-lettered in the minute. Maximum would keep only the
+# busiest task and drop the rest. A cumulative total would never return to OK.
 resource "aws_cloudwatch_metric_alarm" "dead_letter" {
   alarm_name          = "${local.name}-dead-letter"
-  alarm_description   = "Events were dead-lettered in this minute. The metric is a per-period count from Micrometer, not a cumulative total."
+  alarm_description   = "At least one event was dead-lettered in this minute, summed across tasks. The metric is Micrometer's per-step delta email.dlt.count."
   namespace           = var.app_metrics_namespace
   metric_name         = var.metric_dead_letter_count_name
   comparison_operator = "GreaterThanThreshold"
   threshold           = 0
   evaluation_periods  = 1
   period              = 60
-  statistic           = "Maximum"
+  statistic           = "Sum"
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
   ok_actions          = [aws_sns_topic.alerts.arn]
-  dimensions          = length(var.app_metric_dimensions) == 0 ? null : var.app_metric_dimensions
 }
 
+# Maximum, not Average. The gauge is one task's own last-60-second percent.
+# Tasks share the metric name and have no instance dimension. Maximum is the
+# worst task, so one task at 100 percent still alarms. Average would hide it
+# behind the healthy tasks. The value is already a percent, not a 0 to 1 ratio.
 resource "aws_cloudwatch_metric_alarm" "failure_rate" {
   alarm_name          = "${local.name}-failure-rate"
-  alarm_description   = "The send failure rate is at or above the configured percentage. The threshold is a placeholder until real traffic is seen."
+  alarm_description   = "The worst task's send failure rate, over its last 60 seconds, is at or above the threshold. The threshold is a placeholder until real traffic is seen."
   namespace           = var.app_metrics_namespace
   metric_name         = var.metric_failure_rate_name
   comparison_operator = "GreaterThanOrEqualToThreshold"
@@ -179,9 +183,8 @@ resource "aws_cloudwatch_metric_alarm" "failure_rate" {
   evaluation_periods  = 5
   datapoints_to_alarm = 5
   period              = 60
-  statistic           = "Average"
+  statistic           = "Maximum"
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
   ok_actions          = [aws_sns_topic.alerts.arn]
-  dimensions          = length(var.app_metric_dimensions) == 0 ? null : var.app_metric_dimensions
 }

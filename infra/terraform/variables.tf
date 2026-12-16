@@ -54,15 +54,15 @@ variable "desired_count" {
   }
 }
 
-# Spring Boot's usual HTTP port. The load balancer and the security group both use it.
+# API and /actuator/health. The load balancer targets this port. Prometheus is 8081 and is not routed here.
 variable "container_port" {
   type        = number
-  description = "Port the container listens on. The actuator health endpoint is served here."
+  description = "Port for the API and the actuator health endpoint. The load balancer forwards only this port."
   default     = 8080
 
   validation {
-    condition     = var.container_port > 0 && var.container_port < 65536
-    error_message = "container_port must be between 1 and 65535."
+    condition     = var.container_port == 8080
+    error_message = "The service listens on 8080. Port 8081 is Prometheus and is not the load balancer port."
   }
 }
 
@@ -107,11 +107,11 @@ variable "image_tag" {
   }
 }
 
-# Non-secret process settings whose Spring names are not final yet.
-# Passwords do not belong here. See smtp_password_env_name and the database secret.
+# Non-secret settings Terraform does not own: broker list, mail host and username,
+# and the OTLP endpoint. Names are in docs/configuration.md. Passwords do not belong here.
 variable "app_environment" {
   type        = map(string)
-  description = "Extra environment variables for the container. Example keys: SPRING_KAFKA_BOOTSTRAP_SERVERS, SPRING_MAIL_HOST, OTEL_EXPORTER_OTLP_ENDPOINT, EMAIL_INSTANCE_COUNT, SPRING_DATASOURCE_URL, ALERTS_SNS_TOPIC_ARN, ATTACHMENTS_S3_BUCKET, SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUER_URI. Keys listed in locals.tf are overwritten with the real resource values."
+  description = "Extra environment variables. Set SPRING_KAFKA_BOOTSTRAPSERVERS, EMAILSERVICE_SMTP_HOST, EMAILSERVICE_SMTP_USERNAME and MANAGEMENT_OTLP_TRACING_ENDPOINT. Keys in locals.tf are overwritten with real resource values."
   default     = {}
 
   validation {
@@ -122,11 +122,11 @@ variable "app_environment" {
   }
 }
 
-# Env var that receives the mail server password. Simple Java Mail may not use Spring's mail properties; rename this when the Java config is fixed.
+# Env var for email-service.smtp.password. The value comes from Secrets Manager, not from this map.
 variable "smtp_password_env_name" {
   type        = string
-  description = "Environment variable holding the mail server password, injected from Secrets Manager. The value is not stored in Terraform."
-  default     = "SPRING_MAIL_PASSWORD"
+  description = "Environment variable holding the mail server password, injected from Secrets Manager. The service binds EMAILSERVICE_SMTP_PASSWORD."
+  default     = "EMAILSERVICE_SMTP_PASSWORD"
 }
 
 # Env var that receives the RDS master password. RDS stores that password; ECS injects one JSON field from it.
@@ -148,18 +148,19 @@ variable "jwt_issuer" {
   }
 }
 
-# Audience claim the authorizer requires. Which claim carries the calling service name is still an open design item, and is enforced in the app, not here.
+# One audience. API Gateway wants a list. The service checks that same string as EMAILSERVICE_SECURITY_AUDIENCE.
+# Which claim carries the calling service name stays an open item. The service default is service_name.
 variable "jwt_audience" {
   type        = list(string)
-  description = "Audience values the JWT authorizer accepts. At least one."
+  description = "The one audience the API Gateway and the service both require. Passed to the authorizer as a list and to the task as EMAILSERVICE_SECURITY_AUDIENCE."
 
   validation {
-    condition     = length(var.jwt_audience) > 0 && alltrue([for a in var.jwt_audience : length(a) > 0])
-    error_message = "jwt_audience must contain at least one non-empty audience."
+    condition     = length(var.jwt_audience) == 1 && alltrue([for value in var.jwt_audience : length(value) > 0])
+    error_message = "jwt_audience must be exactly one non-empty value. The API Gateway and the service both check that same aud."
   }
 }
 
-# Where the company mail server lives on the network. The app still needs the hostname in app_environment (SPRING_MAIL_HOST).
+# Where the company mail server lives on the network. The hostname is EMAILSERVICE_SMTP_HOST in app_environment. The CIDR is only the security group.
 variable "mail_server_cidr_blocks" {
   type        = list(string)
   description = "CIDR blocks of the mail server. Tasks may open SMTP only to these addresses. Prefer a /32 per host."
@@ -170,15 +171,39 @@ variable "mail_server_cidr_blocks" {
   }
 }
 
-# SMTP submission port. 587 is the usual authenticated-submission port; 465 is implicit TLS. Must match what the mail server actually listens on.
+# 587 is STARTTLS (SMTP_TLS). 465 is TLS from the first byte (SMTPS). The task transport is chosen from this port.
 variable "mail_server_port" {
   type        = number
-  description = "TCP port of the mail server. Also written to the task as SPRING_MAIL_PORT."
+  description = "TCP port of the mail server. 587 sets EMAILSERVICE_SMTP_TRANSPORT to SMTP_TLS. 465 sets SMTPS."
   default     = 587
 
   validation {
-    condition     = var.mail_server_port > 0 && var.mail_server_port < 65536
-    error_message = "mail_server_port must be between 1 and 65535."
+    condition     = contains([465, 587], var.mail_server_port)
+    error_message = "mail_server_port must be 587 (STARTTLS) or 465 (SMTPS)."
+  }
+}
+
+# Placeholder until the company domain replaces notification@companyname.com. The service uses this as the From address when the event omits one.
+variable "smtp_from_address" {
+  type        = string
+  description = "Default From address, injected as EMAILSERVICE_SMTP_FROMADDRESS. Replace the placeholder domain before a real deploy."
+  default     = "notification@companyname.com"
+
+  validation {
+    condition     = can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.smtp_from_address))
+    error_message = "smtp_from_address must look like an email address."
+  }
+}
+
+# Fraction of traces to export. 0.1 is the service default: about 5 traces a second at 50 emails a second.
+variable "tracing_sampling_probability" {
+  type        = number
+  description = "MANAGEMENT_TRACING_SAMPLING_PROBABILITY. 1 exports every trace. 0.1 is the production default."
+  default     = 0.1
+
+  validation {
+    condition     = var.tracing_sampling_probability >= 0 && var.tracing_sampling_probability <= 1
+    error_message = "tracing_sampling_probability must be between 0 and 1."
   }
 }
 
@@ -242,12 +267,12 @@ variable "kafka_topic_names" {
   })
   description = "Names of the six Kafka topics. normal and high are the main topics. The three retry topics are shared by both priorities. dead_letter is for permanent failures."
   default = {
-    normal      = "email.normal"
-    high        = "email.high"
+    normal      = "email.events.normal"
+    high        = "email.events.high"
     retry_30s   = "email.retry.30s"
     retry_5m    = "email.retry.5m"
     retry_1h    = "email.retry.1h"
-    dead_letter = "email.dead-letter"
+    dead_letter = "email.dlt"
   }
 
   validation {
@@ -272,12 +297,10 @@ variable "kafka_topic_names" {
   }
 }
 
-# Prefix, not one finished group id. The service uses a group per main topic and
-# per retry consumer. Those names are not final. IAM allows every group that
-# starts with this string, and the task receives it as KAFKA_CONSUMER_GROUP.
+# The service appends -normal, -high and -retry. IAM allows the prefix plus anything after it.
 variable "kafka_consumer_group" {
   type        = string
-  description = "Prefix of the Kafka consumer group names. The MSK policy allows every group name that starts with this value, for example email-service-normal and email-service-retry-30s when the prefix is email-service. The task receives the prefix, not one final group id."
+  description = "Prefix of the Kafka consumer groups. The service uses <prefix>-normal, <prefix>-high and <prefix>-retry. The MSK policy allows every group name that starts with this value. Injected as EMAILSERVICE_CONSUMERGROUPPREFIX."
   default     = "email-service"
 
   validation {
@@ -386,17 +409,18 @@ variable "ecr_keep_image_count" {
   }
 }
 
-# Micrometer does not push to CloudWatch unless the app (or a collector) is configured to. These names must match that export.
+# Same string is written to MANAGEMENT_CLOUDWATCH_METRICS_EXPORT_NAMESPACE and used by the alarms.
 variable "app_metrics_namespace" {
   type        = string
-  description = "CloudWatch namespace the app's Micrometer metrics are published under. Alarms use this namespace and do nothing useful until those metrics exist."
-  default     = "EmailService"
+  description = "CloudWatch namespace for the service metrics. The task turns export on and may call PutMetricData only in this namespace."
+  default     = "email-service"
 }
 
+# Micrometer appends .value to the gauge email.circuit.breaker.open. Dimension breaker=smtp is fixed on the alarm.
 variable "metric_circuit_breaker_open_name" {
   type        = string
-  description = "Metric that is 1 while the mail circuit breaker is open and 0 while it is closed."
-  default     = "circuit_breaker_open"
+  description = "Gauge that is 1 while the SMTP circuit breaker is open and 0 when it is closed or half-open. Dimension breaker=smtp."
+  default     = "email.circuit.breaker.open.value"
 }
 
 # Maximum > 0 over 60 seconds is right only when this metric is a per-period
@@ -406,14 +430,14 @@ variable "metric_circuit_breaker_open_name" {
 # intended source. A gauge of topic depth would need a different alarm.
 variable "metric_dead_letter_count_name" {
   type        = string
-  description = "Per-period count of events dead-lettered in the alarm window. Micrometer's CloudWatch registry publishes counters as deltas. Do not point this at a cumulative total."
-  default     = "dead_letter_count"
+  description = "Per-period count of events dead-lettered in the alarm window. Micrometer names the counter email.dlt.count. Do not point this at a cumulative total."
+  default     = "email.dlt.count"
 }
 
 variable "metric_failure_rate_name" {
   type        = string
-  description = "Send failure rate as a percentage from 0 to 100. Change the threshold if the app publishes a 0 to 1 ratio instead."
-  default     = "failure_rate"
+  description = "Gauge email.send.failure.rate.value: percent of SMTP outcomes that failed in the last 60 seconds on one instance. No dimensions."
+  default     = "email.send.failure.rate.value"
 }
 
 # The design says to set this after real traffic. 10 is a placeholder, not a tuned SLO.
@@ -439,11 +463,16 @@ variable "alb_5xx_per_minute_threshold" {
   }
 }
 
-# CloudWatch finds a metric only when every dimension matches. Leave empty if the metrics have no dimensions.
-variable "app_metric_dimensions" {
-  type        = map(string)
-  description = "Dimensions on the app metrics, shared by the three app alarms. Must match what Micrometer publishes."
-  default     = {}
+# Empty in production. Metrics are published to CloudWatch. A scrape of port 8081 is only opened for these CIDRs.
+variable "prometheus_scraper_cidr_blocks" {
+  type        = list(string)
+  description = "CIDRs allowed to scrape Prometheus on port 8081. Leave empty. The load balancer and the VPC link never reach that port."
+  default     = []
+
+  validation {
+    condition     = alltrue([for c in var.prometheus_scraper_cidr_blocks : can(cidrhost(c, 0))])
+    error_message = "prometheus_scraper_cidr_blocks must be CIDR blocks."
+  }
 }
 
 # Teams delivery is optional here. Authorizing the Teams tenant is a one-time click in the AWS Chatbot console, which this code cannot do.

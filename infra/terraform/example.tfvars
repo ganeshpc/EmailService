@@ -47,24 +47,23 @@ attachments_bucket_name = "example-company-email-attachments"
 #   order-service = "arn:aws:iam::111122223333:role/order-service"
 # }
 
-# Non-secret settings. Do not put a password in this map.
-# Terraform overwrites EMAIL_INSTANCE_COUNT, SPRING_MAIL_PORT,
-# SPRING_DATASOURCE_URL, SPRING_DATASOURCE_USERNAME, ALERTS_SNS_TOPIC_ARN,
-# ATTACHMENTS_S3_BUCKET, the JWT issuer variable, the six topic names and the
-# consumer-group prefix. Rename those keys in locals.tf when the Java service picks
-# its final property names. The values below for the overwritten keys are
-# documentation, not what the process will see.
+# Settings Terraform does not know. Names are locked in docs/configuration.md.
+# Do not put a password here. Terraform overwrites capacity, SMTP port and
+# transport, From address, the JDBC URL and username, the bucket and its region,
+# the alert topic and its region, the metrics port, the six topic names, the
+# consumer-group prefix, the issuer, the audience, CloudWatch export, and sampling.
+# Port 587 in this file makes the transport SMTP_TLS.
+# The OTLP URL below is HTTP on 4318. Set otlp_exporter_cidr_blocks or the
+# tasks cannot reach it. An https collector on 443 needs no extra rule.
 app_environment = {
-  SPRING_KAFKA_BOOTSTRAP_SERVERS = "b-1.example.kafka.amazonaws.com:9098,b-2.example.kafka.amazonaws.com:9098"
-  SPRING_MAIL_HOST               = "smtp.internal.example"
-  OTEL_EXPORTER_OTLP_ENDPOINT    = "https://otel-collector.internal.example:443"
-
-  EMAIL_INSTANCE_COUNT                                 = "3"
-  SPRING_DATASOURCE_URL                                = "jdbc:postgresql://placeholder:5432/email?sslmode=require"
-  ALERTS_SNS_TOPIC_ARN                                 = "arn:aws:sns:eu-west-1:111122223333:placeholder"
-  ATTACHMENTS_S3_BUCKET                                = "example-company-email-attachments"
-  SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUER_URI = "https://issuer.example.com/"
+  SPRING_KAFKA_BOOTSTRAPSERVERS    = "b-1.example.kafka.amazonaws.com:9098,b-2.example.kafka.amazonaws.com:9098"
+  EMAILSERVICE_SMTP_HOST           = "smtp.internal.example"
+  EMAILSERVICE_SMTP_USERNAME       = "email-service"
+  MANAGEMENT_OTLP_TRACING_ENDPOINT = "http://otel-collector.internal.example:4318/v1/traces"
 }
+
+# Replace the placeholder domain before a real deploy.
+smtp_from_address = "notification@companyname.com"
 
 # Teams delivery. Leave false until a person has authorized the tenant in the
 # AWS Chatbot console and copied the ids. A webhook subscription is the other
