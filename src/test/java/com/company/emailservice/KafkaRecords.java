@@ -15,7 +15,7 @@ import org.apache.kafka.common.serialization.StringDeserializer;
  * Reads a topic from the beginning with its own consumer group, so the service's
  * group is not disturbed. Used to assert retry and dead-letter records, including headers.
  */
-final class KafkaRecords {
+public final class KafkaRecords {
 
     private KafkaRecords() {
         // Static helper.
@@ -32,7 +32,7 @@ final class KafkaRecords {
      * @return the matching record
      * @throws AssertionError when the timeout expires with no match
      */
-    static ConsumerRecord<String, String> await(
+    public static ConsumerRecord<String, String> await(
             String bootstrap, String topic, Predicate<ConsumerRecord<String, String>> match, Duration timeout) {
         List<ConsumerRecord<String, String>> seen = new ArrayList<>();
         long deadline = System.nanoTime() + timeout.toNanos();
@@ -57,7 +57,7 @@ final class KafkaRecords {
      * @param timeout how long to look
      * @return true when a record with that key is in the log
      */
-    static boolean containsKey(String bootstrap, String topic, String key, Duration timeout) {
+    public static boolean containsKey(String bootstrap, String topic, String key, Duration timeout) {
         try {
             await(bootstrap, topic, record -> key.equals(record.key()), timeout);
             return true;

@@ -21,6 +21,8 @@ import java.util.List;
  * @param bodyHtml HTML body before sanitizing
  * @param bodyText optional plain-text part
  * @param priority {@code high} or {@code normal}; a missing field was stored as {@code normal}
+ * @param attachments claim-check references; empty, never null, when the event has none.
+ *     The bytes are not in this object. See {@link AttachmentRef}.
  */
 public record EmailContent(
         String eventId,
@@ -33,4 +35,5 @@ public record EmailContent(
         String subject,
         String bodyHtml,
         String bodyText,
-        String priority) {}
+        String priority,
+        List<AttachmentRef> attachments) {}

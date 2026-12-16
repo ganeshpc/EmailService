@@ -136,14 +136,16 @@ public class EmailServiceProperties {
 
         /**
          * Largest single attachment, in bytes. Default 10485760 (10 * 1024 * 1024).
-         * The schema enforces the same cap on {@code sizeBytes}. The real file size
-         * is checked when downloads exist; this slice does not download files.
+         * The schema enforces the same cap on a declared {@code sizeBytes}. The
+         * store also checks the object's real size, before the download and again
+         * while streaming.
          */
         public int maxAttachmentBytes = 10_485_760;
 
         /**
-         * Largest sum of attachment {@code sizeBytes} on one event, in bytes.
-         * Default 20971520 (20 * 1024 * 1024).
+         * Largest sum of attachments on one email, in bytes. Default 20971520
+         * (20 * 1024 * 1024). The parser applies it to declared {@code sizeBytes}.
+         * The store applies it to the real object sizes.
          */
         public long maxAttachmentsTotalBytes = 20_971_520L;
 

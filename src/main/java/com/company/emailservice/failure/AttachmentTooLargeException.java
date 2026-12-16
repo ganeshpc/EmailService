@@ -1,11 +1,14 @@
 package com.company.emailservice.failure;
 
 /**
- * The attachment slice throws this when a downloaded file is over the size cap.
+ * A real object, or the sum of them, is over the configured cap.
  *
- * <p>The event's declared {@code sizeBytes} is already rejected at validation time.
- * This exception is for the real object being larger than the number in the event.
- * That is permanent: fetching it again yields the same bytes.
+ * <p>The schema already rejects a declared {@code sizeBytes} above 10 MB, and the
+ * parser rejects a declared total above the per-email cap. This exception is the
+ * check against the object's actual size, before the download and again while
+ * the bytes are streaming, in case the object grew. That is permanent: fetching
+ * the same object again yields the same refusal. A declared size that does not
+ * match the object is {@link AttachmentRejectedException}, not this one.
  */
 public class AttachmentTooLargeException extends RuntimeException {
 

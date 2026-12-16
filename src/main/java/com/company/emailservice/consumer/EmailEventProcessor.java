@@ -1,5 +1,7 @@
 package com.company.emailservice.consumer;
 
+import com.company.emailservice.attachment.AttachmentStore;
+import com.company.emailservice.attachment.StoredAttachment;
 import com.company.emailservice.config.EmailServiceProperties;
 import com.company.emailservice.event.EmailContent;
 import com.company.emailservice.event.EmailEventParser;
@@ -17,6 +19,7 @@ import io.github.resilience4j.bulkhead.BulkheadFullException;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import com.company.emailservice.status.Claim;
 import com.company.emailservice.status.SendStatusRepository;
+import java.util.List;
 import java.util.Optional;
 import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.header.internals.RecordHeaders;
@@ -44,6 +47,11 @@ import org.springframework.stereotype.Component;
  * PENDING is tried again. A crash between SMTP acceptance and the status update can
  * send the email twice. A crash between a retry publish and the offset commit can
  * put a second copy on the retry topic. Both are the at-least-once gap.
+ *
+ * <p>Attachments are fetched after the claim and before SMTP (design step 4). A
+ * duplicate whose row is already SENT or FAILED returns before that download, so
+ * it does not touch S3. The temp files are deleted when the send returns, including
+ * when the send throws. The download is outside the circuit breaker.
  */
 @Component
 public class EmailEventProcessor {
@@ -53,6 +61,7 @@ public class EmailEventProcessor {
     private final EmailEventParser parser;
     private final SendStatusRepository statuses;
     private final HtmlBodySanitizer sanitizer;
+    private final AttachmentStore attachments;
     private final OutboundMail sender;
     private final FailureClassifier classifier;
     private final FailurePublisher publisher;
@@ -64,6 +73,7 @@ public class EmailEventProcessor {
      * @param parser schema and code-rule validation
      * @param statuses dedupe row and status updates
      * @param sanitizer HTML allow-list applied before send
+     * @param attachments S3 claim-check download; no-op when the event has none
      * @param sender rate limit, breaker and pooled SMTP send
      * @param classifier temporary, permanent, or unknown
      * @param publisher retry and dead-letter publishes
@@ -75,6 +85,7 @@ public class EmailEventProcessor {
             EmailEventParser parser,
             SendStatusRepository statuses,
             HtmlBodySanitizer sanitizer,
+            AttachmentStore attachments,
             OutboundMail sender,
             FailureClassifier classifier,
             FailurePublisher publisher,
@@ -84,6 +95,7 @@ public class EmailEventProcessor {
         this.parser = parser;
         this.statuses = statuses;
         this.sanitizer = sanitizer;
+        this.attachments = attachments;
         this.sender = sender;
         this.classifier = classifier;
         this.publisher = publisher;
@@ -165,9 +177,15 @@ public class EmailEventProcessor {
         EmailContent content = incoming.content();
         String safeHtml = sanitizer.sanitize(content.bodyHtml());
         int recipients = content.to().size() + content.cc().size() + content.bcc().size();
-        log.info("eventId={} sending recipients={}", content.eventId(), recipients);
+        log.info("eventId={} sending recipients={} attachments={}",
+                content.eventId(), recipients, content.attachments().size());
+        // Files are deleted in finally, before markSent. A database error after a
+        // successful send still removes them; the redelivery downloads again.
+        // A fetch failure deletes its own partial files before it throws.
+        List<StoredAttachment> files = List.of();
         try {
-            sender.send(content, safeHtml);
+            files = attachments.fetch(content.attachments(), content.sourceService());
+            sender.send(content, safeHtml, files);
         } catch (CallNotPermittedException | SendPermitUnavailableException | BulkheadFullException ex) {
             // The row, if the claim inserted one, stays PENDING. Do not retry or dead-letter.
             log.info(
@@ -178,6 +196,8 @@ public class EmailEventProcessor {
         } catch (RuntimeException ex) {
             onSendFailure(key, payload, headers, sourceTopic, content.eventId(), ex, acknowledgment);
             return;
+        } finally {
+            attachments.delete(files);
         }
         statuses.markSent(content.eventId());
         log.info("eventId={} marked SENT", content.eventId());

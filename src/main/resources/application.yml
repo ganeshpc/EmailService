@@ -71,8 +71,27 @@ email-service:
     max-body-bytes: 512000
     max-recipients: 50
     # 10 MB per file (also the schema maximum) and 20 MB per email.
+    # Declared sizeBytes is checked here. The real object size is checked again at download.
     max-attachment-bytes: 10485760
     max-attachments-total-bytes: 20971520
+  attachments:
+    # Only this bucket may be named in an event. Another bucket is a permanent failure.
+    # Each publisher uploads under its own prefix: <sourceService>/.
+    bucket: email-attachments
+    # Region for the SDK. Default us-east-1. Credentials are the ECS task role.
+    # This file has no access key and no secret key.
+    region: us-east-1
+    # Empty in production. The local profile points this at LocalStack.
+    # An endpoint requires access-key and secret-key. Keys without an endpoint fail startup.
+    endpoint: ""
+    # Path-style URLs are for LocalStack. Real S3 uses virtual-hosted URLs. Default false.
+    path-style: false
+    access-key: ""
+    secret-key: ""
+    # Temp files the SMTP library reads. Crash leftovers named es-att-* are removed at startup.
+    temp-dir: ${java.io.tmpdir}/email-service-attachments
+    # One S3 call, including the body. A hang becomes a temporary failure. Default 30 seconds.
+    call-timeout: 30s
   smtp:
     host: localhost
     port: 1025

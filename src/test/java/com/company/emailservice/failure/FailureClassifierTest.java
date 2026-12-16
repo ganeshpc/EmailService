@@ -15,7 +15,7 @@ import org.springframework.dao.DataAccessResourceFailureException;
 
 /**
  * Each row of the design's classification table, without Kafka or SMTP.
- * S3 and template failures are classified here even though nothing raises them yet.
+ * S3 failures are temporary and do not raise the circuit-breaker signal.
  */
 class FailureClassifierTest {
 
@@ -57,15 +57,45 @@ class FailureClassifierTest {
     }
 
     /**
-     * Scenario: S3 throws. The attachment slice is not built yet.
-     * Expected: temporary storage failure, and it does not look like the mail server is down.
+     * Scenario: S3 throws, including a missing object, access denied, or a network error.
+     * Expected: temporary storage failure. A late upload can still succeed. None of
+     * these look like the mail server is down, so the SMTP breaker stays shut.
      */
     @Test
     void s3DownloadErrorIsTemporary() {
-        ClassifiedFailure result = classifier.classify(new ObjectStorageException("s3 down", null));
+        ClassifiedFailure wrapped = classifier.classify(new ObjectStorageException("s3 down", null));
+        ClassifiedFailure missing = classifier.classify(
+                software.amazon.awssdk.services.s3.model.NoSuchKeyException.builder()
+                        .statusCode(404).message("Not Found").build());
+        ClassifiedFailure denied = classifier.classify(
+                software.amazon.awssdk.services.s3.model.S3Exception.builder()
+                        .statusCode(403).message("Access Denied").build());
+        ClassifiedFailure network = classifier.classify(
+                software.amazon.awssdk.core.exception.SdkClientException.builder()
+                        .message("connection refused").build());
 
-        assertThat(result.bucket()).isEqualTo(FailureBucket.TEMPORARY);
-        assertThat(result.kind()).isEqualTo(FailureKind.STORAGE);
+        assertThat(wrapped.bucket()).isEqualTo(FailureBucket.TEMPORARY);
+        assertThat(wrapped.kind()).isEqualTo(FailureKind.STORAGE);
+        assertThat(wrapped.circuitBreakerSignal()).isFalse();
+        assertThat(missing.kind()).isEqualTo(FailureKind.STORAGE);
+        assertThat(missing.circuitBreakerSignal()).isFalse();
+        assertThat(denied.bucket()).isEqualTo(FailureBucket.TEMPORARY);
+        assertThat(denied.circuitBreakerSignal()).isFalse();
+        assertThat(network.kind()).isEqualTo(FailureKind.STORAGE);
+        assertThat(network.circuitBreakerSignal()).isFalse();
+    }
+
+    /**
+     * Scenario: the bucket, the prefix, or the declared size is refused.
+     * Expected: permanent attachment failure, and it does not open the SMTP breaker.
+     */
+    @Test
+    void rejectedAttachmentIsPermanent() {
+        ClassifiedFailure result = classifier.classify(
+                new AttachmentRejectedException("bucket other is not the attachments bucket"));
+
+        assertThat(result.bucket()).isEqualTo(FailureBucket.PERMANENT);
+        assertThat(result.kind()).isEqualTo(FailureKind.ATTACHMENT);
         assertThat(result.circuitBreakerSignal()).isFalse();
     }
 

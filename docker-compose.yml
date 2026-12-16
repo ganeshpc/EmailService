@@ -92,6 +92,10 @@ services:
       - "4566:4566"
     environment:
       SERVICES: s3
+    volumes:
+      # Runs once LocalStack is ready and creates the attachments bucket.
+      # The file has to be executable. The 30-day lifecycle rule is Terraform, not this hook.
+      - ./scripts/create-bucket.sh:/etc/localstack/init/ready.d/create-bucket.sh:ro
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4566/_localstack/health"]
       interval: 5s

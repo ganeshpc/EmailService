@@ -1,6 +1,8 @@
 package com.company.emailservice.send;
 
+import com.company.emailservice.attachment.StoredAttachment;
 import com.company.emailservice.event.EmailContent;
+import java.util.List;
 
 /**
  * The send step the processor calls. The production bean is the protected sender:
@@ -23,6 +25,8 @@ public interface OutboundMail {
      *
      * @param content validated full-content event
      * @param sanitizedHtml HTML with scripts and event handlers removed
+     * @param attachments temp files from the claim-check download; empty when there are none.
+     *     The caller deletes them after this method returns, including when it throws.
      */
-    void send(EmailContent content, String sanitizedHtml);
+    void send(EmailContent content, String sanitizedHtml, List<StoredAttachment> attachments);
 }

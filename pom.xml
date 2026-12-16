@@ -25,6 +25,8 @@
         <owasp-html-sanitizer.version>20261110.1</owasp-html-sanitizer.version>
         <greenmail.version>2.1.18</greenmail.version>
         <resilience4j.version>2.2.0</resilience4j.version>
+        <!-- Pinned. Boot does not manage the AWS SDK. Production uses the default credential chain. -->
+        <aws.sdk.version>2.31.50</aws.sdk.version>
     </properties>
 
     <dependencies>
@@ -120,6 +122,13 @@
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
 
+        <!-- S3 downloads for the claim-check attachments. No keys in this dependency. -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>s3</artifactId>
+            <version>${aws.sdk.version}</version>
+        </dependency>
+
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>
@@ -138,6 +147,11 @@
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>localstack</artifactId>
             <scope>test</scope>
         </dependency>
         <dependency>

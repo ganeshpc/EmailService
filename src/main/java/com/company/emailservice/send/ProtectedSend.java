@@ -1,5 +1,6 @@
 package com.company.emailservice.send;
 
+import com.company.emailservice.attachment.StoredAttachment;
 import com.company.emailservice.config.CapacityPlan;
 import com.company.emailservice.config.ProtectionSettings;
 import com.company.emailservice.event.EmailContent;
@@ -14,6 +15,7 @@ import io.github.resilience4j.ratelimiter.RateLimiter;
 import io.github.resilience4j.ratelimiter.RateLimiterConfig;
 import jakarta.annotation.PostConstruct;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.atomic.LongAdder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -142,12 +144,14 @@ public class ProtectedSend implements OutboundMail {
     /**
      * Bulkhead then breaker then SMTP. The bulkhead cap equals the pool size, so
      * listener threads cannot open more connections than this instance was given.
+     * Attachment bytes are already on disk. An S3 failure never reaches this
+     * method, so it cannot open the breaker.
      */
     @Override
-    public void send(EmailContent content, String sanitizedHtml) {
+    public void send(EmailContent content, String sanitizedHtml, List<StoredAttachment> attachments) {
         bulkhead.acquirePermission();
         try {
-            circuitBreaker.executeRunnable(() -> smtp.send(content, sanitizedHtml));
+            circuitBreaker.executeRunnable(() -> smtp.send(content, sanitizedHtml, attachments));
         } finally {
             bulkhead.releasePermission();
         }

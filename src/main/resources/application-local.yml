@@ -9,6 +9,13 @@ spring:
     password: emailservice
 
 email-service:
+  attachments:
+    # LocalStack only. These dummy keys are refused unless an endpoint is set,
+    # and production config sets neither.
+    endpoint: http://localhost:4566
+    path-style: true
+    access-key: test
+    secret-key: test
   smtp:
     host: localhost
     port: 1025

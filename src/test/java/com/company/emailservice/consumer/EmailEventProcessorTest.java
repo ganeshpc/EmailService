@@ -10,13 +10,17 @@ import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.Mockito.when;
 
+import com.company.emailservice.attachment.AttachmentStore;
 import com.company.emailservice.config.EmailServiceProperties;
 import com.company.emailservice.config.RetrySettings;
 import com.company.emailservice.event.EmailEventParser;
 import com.company.emailservice.event.HtmlBodySanitizer;
+import com.company.emailservice.failure.AttachmentTooLargeException;
 import com.company.emailservice.failure.ClassifiedFailure;
+import com.company.emailservice.failure.ObjectStorageException;
 import com.company.emailservice.failure.FailureClassifier;
 import com.company.emailservice.failure.FailurePublisher;
 import com.company.emailservice.failure.RetrySchedule;
@@ -43,6 +47,7 @@ class EmailEventProcessorTest {
     private static final String EVENT_ID = "offset-order-1";
 
     private SendStatusRepository statuses;
+    private AttachmentStore attachments;
     private OutboundMail sender;
     private FailurePublisher publisher;
     private Acknowledgment acknowledgment;
@@ -55,6 +60,7 @@ class EmailEventProcessorTest {
     @BeforeEach
     void setUp() {
         statuses = mock(SendStatusRepository.class);
+        attachments = mock(AttachmentStore.class);
         sender = mock(OutboundMail.class);
         publisher = mock(FailurePublisher.class);
         acknowledgment = mock(Acknowledgment.class);
@@ -64,6 +70,7 @@ class EmailEventProcessorTest {
                 parser,
                 statuses,
                 new HtmlBodySanitizer(),
+                attachments,
                 sender,
                 new FailureClassifier(),
                 publisher,
@@ -71,6 +78,7 @@ class EmailEventProcessorTest {
                 mock(SendFailureMonitor.class),
                 properties);
         when(statuses.claim(anyString(), anyString(), any())).thenReturn(Claim.FRESH);
+        when(attachments.fetch(any(), any())).thenReturn(java.util.List.of());
     }
 
     /**
@@ -99,7 +107,7 @@ class EmailEventProcessorTest {
     void temporaryFailurePublishesRetryThenAcknowledges() {
         doThrow(new IllegalStateException("connection timed out for a@example.com"))
                 .when(sender)
-                .send(any(), anyString());
+                .send(any(), anyString(), any());
 
         processor.process(EVENT_ID, validEvent(), acknowledgment);
 
@@ -120,7 +128,7 @@ class EmailEventProcessorTest {
     void retryPublishFailureDoesNotAcknowledge() {
         doThrow(new IllegalStateException("connection timed out"))
                 .when(sender)
-                .send(any(), anyString());
+                .send(any(), anyString(), any());
         doThrow(new TimeoutException("broker"))
                 .when(publisher)
                 .publishRetry(any(), any(), any(), anyInt(), any(), any());
@@ -162,7 +170,7 @@ class EmailEventProcessorTest {
         order.verify(publisher).publishDeadLetter(eq(EVENT_ID), eq("{}"), eq(0), eq("email.events.normal"), any());
         order.verify(statuses).markFailed(eq(EVENT_ID), anyString());
         order.verify(acknowledgment).acknowledge();
-        verify(sender, never()).send(any(), anyString());
+        verify(sender, never()).send(any(), anyString(), any());
     }
 
     /**
@@ -196,10 +204,67 @@ class EmailEventProcessorTest {
 
         processor.process(EVENT_ID, validEvent(), acknowledgment);
 
-        verify(sender, never()).send(any(), anyString());
+        verify(sender, never()).send(any(), anyString(), any());
+        verify(attachments, never()).fetch(any(), any());
         verify(statuses, never()).markSent(anyString());
         verify(publisher, never()).publishDeadLetter(any(), any(), anyInt(), any(), any());
         verify(acknowledgment).acknowledge();
+    }
+
+    /**
+     * Scenario: a new event is sendable.
+     * Expected: the status claim happens, then the attachment download, then SMTP.
+     * A duplicate returns before the download. This test locks the successful order.
+     */
+    @Test
+    void downloadsAfterTheClaimAndBeforeSend() {
+        processor.process(EVENT_ID, validEvent(), acknowledgment);
+
+        InOrder order = inOrder(statuses, attachments, sender);
+        order.verify(statuses).claim(anyString(), anyString(), any());
+        order.verify(attachments).fetch(any(), eq("order-service"));
+        order.verify(sender).send(any(), anyString(), any());
+    }
+
+    /**
+     * Scenario: S3 cannot be read (missing object, access denied, or the network).
+     * Expected: temporary, so the event goes to the first retry topic and the row
+     * stays PENDING. SMTP is not called, so this cannot open the circuit breaker.
+     */
+    @Test
+    void storageFailureRetriesWithoutSending() {
+        org.mockito.Mockito.doThrow(new ObjectStorageException("NoSuchKey", null))
+                .when(attachments)
+                .fetch(any(), any());
+
+        processor.process(EVENT_ID, validEvent(), acknowledgment);
+
+        verify(publisher).publishRetry(
+                eq(EVENT_ID), anyString(), eq("email.retry.30s"), eq(1), eq("email.events.normal"), any());
+        verify(acknowledgment).acknowledge();
+        verify(sender, never()).send(any(), anyString(), any());
+        verify(statuses, never()).markFailed(anyString(), any());
+        verify(statuses, never()).markSent(anyString());
+    }
+
+    /**
+     * Scenario: the object is over the per-file cap.
+     * Expected: permanent. Dead letter, then FAILED. No SMTP send.
+     */
+    @Test
+    void oversizedAttachmentIsDeadLettered() {
+        org.mockito.Mockito.doThrow(new AttachmentTooLargeException(
+                        "attachment note.txt is 40 bytes, the maximum per file is 32"))
+                .when(attachments)
+                .fetch(any(), any());
+
+        processor.process(EVENT_ID, validEvent(), acknowledgment);
+
+        InOrder order = inOrder(publisher, statuses, acknowledgment);
+        order.verify(publisher).publishDeadLetter(eq(EVENT_ID), anyString(), eq(0), eq("email.events.normal"), any());
+        order.verify(statuses).markFailed(eq(EVENT_ID), contains("per file"));
+        order.verify(acknowledgment).acknowledge();
+        verify(sender, never()).send(any(), anyString(), any());
     }
 
     /**

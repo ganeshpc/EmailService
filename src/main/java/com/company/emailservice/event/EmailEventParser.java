@@ -24,10 +24,12 @@ import org.springframework.stereotype.Component;
  * actually be checked. This parser turns format assertions on, because the design
  * says address format is our job.
  *
- * <p>Rules the schema cannot express (recipient total, body size, attachment total,
- * the Kafka key, priority against this topic) are checked in code after the schema
- * passes. Template mode and attachments are valid events that this slice cannot
- * send yet; they become a permanent failure with that reason, not a retry.
+ * <p>Rules the schema cannot express (recipient total, body size, the declared
+ * attachment total, the Kafka key, priority against this topic) are checked in
+ * code after the schema passes. Template mode is a valid event that this slice
+ * cannot send yet; it becomes a permanent failure with that reason, not a retry.
+ * Attachments are references only (the claim check pattern, see {@link AttachmentRef}).
+ * The bytes are downloaded later, after the dedupe claim.
  */
 @Component
 public class EmailEventParser {
@@ -124,7 +126,8 @@ public class EmailEventParser {
                 node.get("subject").asText(),
                 node.get("bodyHtml").asText(),
                 text(node.get("bodyText")),
-                node.hasNonNull("priority") ? node.get("priority").asText() : "normal");
+                node.hasNonNull("priority") ? node.get("priority").asText() : "normal",
+                attachments(node));
         return new IncomingEmail(eventId, content.sourceService(), correlationId, null, content);
     }
 
@@ -168,11 +171,6 @@ public class EmailEventParser {
             return "template mode is not supported yet";
         }
 
-        JsonNode attachments = node.get("attachments");
-        if (attachments != null && attachments.isArray() && !attachments.isEmpty()) {
-            return "attachments are not supported yet";
-        }
-
         // Priority has to match the topic. A missing priority means normal, so it
         // belongs on the normal topic. High on the normal topic would jump the queue
         // the high topic exists to protect. The high topic is consumed in a later slice;
@@ -186,8 +184,9 @@ public class EmailEventParser {
     }
 
     /**
-     * Sums declared attachment sizes. The bytes on the object are checked when
-     * downloads exist; this slice only trusts the number in the event.
+     * Sums declared {@code sizeBytes}. A missing size adds nothing here; the
+     * store compares the real object to the cap and, when the field is present,
+     * to this number. An overstated total fails here, before any download.
      */
     private static long attachmentBytes(JsonNode node) {
         JsonNode attachments = node.get("attachments");
@@ -266,6 +265,29 @@ public class EmailEventParser {
             return value;
         }
         return value.substring(0, max);
+    }
+
+    /**
+     * Attachment references after the schema has accepted the array. The bytes
+     * are not copied. An empty or missing array is an empty list, never null.
+     */
+    private static List<AttachmentRef> attachments(JsonNode node) {
+        JsonNode array = node.get("attachments");
+        if (array == null || !array.isArray() || array.isEmpty()) {
+            return List.of();
+        }
+        List<AttachmentRef> refs = new ArrayList<>();
+        for (JsonNode item : array) {
+            JsonNode size = item.get("sizeBytes");
+            Long sizeBytes = size != null && size.isIntegralNumber() ? size.asLong() : null;
+            refs.add(new AttachmentRef(
+                    item.get("bucket").asText(),
+                    item.get("key").asText(),
+                    item.get("fileName").asText(),
+                    text(item.get("contentType")),
+                    sizeBytes));
+        }
+        return List.copyOf(refs);
     }
 
     /**

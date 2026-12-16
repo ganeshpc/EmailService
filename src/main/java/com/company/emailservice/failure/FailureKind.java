@@ -26,7 +26,10 @@ public enum FailureKind {
     /** The address is malformed, or the server rejected that recipient. */
     REJECTED_RECIPIENT,
 
-    /** Declared or downloaded attachment bytes are over the cap. */
+    /**
+     * The attachment is over a size cap, or the reference itself is refused
+     * (wrong bucket, key outside the publisher's prefix, or a size mismatch).
+     */
     ATTACHMENT,
 
     /** Unknown template, missing variables, or template mode this slice cannot render. */

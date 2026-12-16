@@ -77,7 +77,7 @@ public class FailureClassifier {
             if ("TemplateException".equals(simple)) {
                 template = true;
             }
-            if ("AttachmentTooLargeException".equals(simple)) {
+            if ("AttachmentTooLargeException".equals(simple) || "AttachmentRejectedException".equals(simple)) {
                 attachment = true;
             }
         }
@@ -196,9 +196,16 @@ public class FailureClassifier {
                 || current instanceof java.net.SocketException;
     }
 
+    /**
+     * S3 failures, including a missing key and a client-side network error.
+     * {@code NoSuchKeyException} does not contain the text {@code S3Exception},
+     * so it is named on its own. These stay off the SMTP circuit breaker.
+     */
     private static boolean isStorage(String simple) {
         return "ObjectStorageException".equals(simple)
                 || "S3Exception".equals(simple)
+                || "NoSuchKeyException".equals(simple)
+                || "SdkClientException".equals(simple)
                 || "AmazonS3Exception".equals(simple);
     }
 

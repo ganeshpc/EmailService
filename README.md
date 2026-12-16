@@ -2,29 +2,32 @@
 
 Other services publish an email event to Kafka. This service validates it, sends it through the company mail server, and records whether the send worked. Publishers own consent and unsubscribes. This service does not look up users.
 
-This repository is slices 1 to 4 of the design in `docs/design.md`: full-content mail on the normal topic, with dedupe, retries, a dead letter topic, a per-instance rate limit, a circuit breaker that pauses the main listener, and a status API. Template rendering, attachments, tracing and the high-priority consumer are not built yet. The project layout and the local stack already have a place for them.
+This repository is slices 1 to 5 of the design in `docs/design.md`: full-content mail on the normal topic, with dedupe, retries, a dead letter topic, a per-instance rate limit, a circuit breaker that pauses the main listener, a status API, and S3 attachments. Template rendering, tracing and the high-priority consumer are not built yet. The project layout and the local stack already have a place for them.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
   publisher[Publishing service] -->|email.events.normal| kafka[Kafka]
+  publisher -->|upload under sourceService/| s3[S3]
   kafka --> consumer[Consumer]
   consumer --> validate[Validate and sanitize]
   validate --> db[(Postgres send_status)]
-  validate --> smtp[Pooled SMTP]
+  consumer -->|after the claim| s3
+  consumer --> smtp[Pooled SMTP]
   smtp --> mail[Mailpit or the company mail server]
 ```
 
 For one event the consumer:
 
-1. Validates the JSON against `src/main/resources/schemas/email-event.schema.json`, then the rules the schema cannot express, and sanitizes HTML.
-2. Inserts a `PENDING` row whose primary key is the event id.
-3. Sends a full-content message with Simple Java Mail.
-4. Marks the row `SENT` only after the mail server accepts it.
-5. Commits the Kafka offset only after that update.
+1. Validates the JSON against `src/main/resources/schemas/email-event.schema.json`, then the rules the schema cannot express (including the declared attachment total), and sanitizes HTML.
+2. Refuses the call when the rate limiter or an open circuit breaker says not to send. No row is written.
+3. Inserts a `PENDING` row whose primary key is the event id. A row that is already `SENT` or `FAILED` stops here.
+4. Streams each attachment from S3. See [Attachments](#attachments). A duplicate stops before this step, so it downloads nothing.
+5. Sends a full-content message with Simple Java Mail, attachments included.
+6. Deletes the temp files, marks the row `SENT` only after the mail server accepts the message, and commits the Kafka offset only after that update.
 
-An event that fails validation, or that uses template mode or attachments, is marked `FAILED` with a reason and published to the dead letter topic. No mail is sent.
+An event that fails validation, or that uses template mode, is marked `FAILED` with a reason and published to the dead letter topic. No mail is sent. Attachment failures are in [Attachments](#attachments).
 
 ### Dedupe, in plain words
 
@@ -41,9 +44,70 @@ Kafka offsets are committed by hand, and only after the status row is durable an
 
 Logs never include the body or the recipient list. An address that has to appear in a log line is masked (`g***@example.com`).
 
+## Attachments
+
+An attachment uses the claim check pattern. The publishing service uploads the file to S3 first. The Kafka event carries a reference only: bucket, key, file name, content type and size. It never carries the bytes. Kafka messages have to stay small (the broker default is about 1 MB) and a file may be 10 MB, so the bytes go from S3 to the mail server just before the send, not through the topic.
+
+The download happens after the dedupe claim and before SMTP. A duplicate whose row is already `SENT` or `FAILED` returns before that step and does not call S3.
+
+### Guards
+
+The configured bucket is the only one an event may name (`email-service.attachments.bucket`, default `email-attachments`). Any other bucket is a permanent failure.
+
+Each publisher uploads under its own prefix, and the key must start with `<sourceService>/`. A key with an empty, `.` or `..` segment is refused too, so `order-service/../billing-service/file` cannot sneak out. This is permanent. The reason: there is one bucket and one IAM role that can read every prefix. The prefix is the only thing that ties an object to the publisher. Without it, `order-service` could attach `billing-service/payroll.csv` and mail it out. Kafka access control does not apply to S3 keys.
+
+Size caps are 10 MB per file and 20 MB per email (`email-service.limits.max-attachment-bytes` and `max-attachments-total-bytes`). The parser adds up declared `sizeBytes` first. The download then reads the real size with `HeadObject` and checks it against both caps and, when `sizeBytes` is present, against that declaration. A mismatch or an over-cap object is permanent, and the body is not downloaded. The same caps are applied again while the bytes are copied, so an object that grows between the size check and the download cannot land a larger file on disk.
+
+The copy uses one 8 KB buffer into a temp file. The file is what the mail library reads, and it can be read twice in the same send (a stream from S3 cannot be rewound). The file's name is a random id, not the publisher's file name. The directory is `email-service.attachments.temp-dir` (default `${java.io.tmpdir}/email-service-attachments`). The file is deleted when the send returns, including when the send throws. Files named `es-att-*` left by a crash are deleted at startup.
+
+The file name on the message is sanitized: the last path segment only, with control characters, quotes, semicolons and slashes removed, so a name cannot inject a header. A content type is kept when it is a single `type/subtype` (`text/plain`, `text/csv`, `image/png`, `application/pdf`). Anything else, including a missing type, becomes `application/octet-stream`. The type is a label for the mail client. Nothing security-relevant branches on it. The part is base64. `DataHandler.writeTo` copies the file through an 8 KB buffer and does not run the text or image content handlers, so a PNG still previews and line endings stay as they were in S3.
+
+Memory, measured through `SmtpEmailSender` into an SMTP server that discards the DATA bytes. Three sends at once, each with a 10,481,664-byte file. All three DATA commands overlapped, and about 43,032,000 bytes were received (the base64 expansion). Heap used, sampled every 5 ms, went from about 13.5 MB to about 26.2 MB. The growth was exactly 12 MiB on three runs. The same three-way send with 256 KB files grew by exactly 10 MiB, so the extra payload added about 2 MB of heap, not a copy of each file. The test fails if the growth reaches 16 MB, which is less than two of those files. The bulkhead still caps how many sends run at once (5 on a 4-instance split).
+
+### Failures
+
+S3 errors are temporary and go to the retry topics: throttling, HTTP 5xx, network errors, a missing `Content-Length`, and also `NoSuchKey` and `AccessDenied`. A publisher may upload the object after the event is already on the topic, and an IAM change can show up late. Retries give that time. When the retries are used up the event is dead-lettered, so a key that never appears does not retry forever.
+
+A wrong bucket, a bad prefix, a size cap and a `sizeBytes` mismatch are permanent: dead letter and `FAILED`. None of these, and none of the S3 errors, count toward the SMTP circuit breaker. The download runs outside the breaker.
+
+Objects are kept for 30 days by an S3 lifecycle rule. Terraform owns that rule, next to the bucket. This application does not expire objects.
+
+### Try it locally
+
+Start the stack. The LocalStack init hook creates `email-attachments`. Upload a file under `order-service/`, then publish the sample. `sizeBytes` is omitted in the sample so any small file matches; a declared size that does not match the object fails permanently.
+
+```bash
+docker compose up -d --wait --wait-timeout 180
+docker compose exec -T localstack awslocal s3 ls
+scripts/upload-attachment order-service samples/receipt.txt receipt.txt
+scripts/upload-attachment order-service samples/dot.png dot.png
+./mvnw spring-boot:run -Dspring-boot.run.profiles=local
+```
+
+In another terminal:
+
+```bash
+scripts/publish samples/with-attachment.json
+curl -s localhost:8025/api/v1/messages
+docker compose exec -T postgres \
+  psql -U emailservice -d emailservice \
+  -c "SELECT event_id, status FROM send_status WHERE event_id = 'sample-attachment-1';"
+```
+
+The Mailpit message has `receipt.txt` (`text/plain`) and `dot.png` (`image/png`). The row is `SENT`.
+
+An event whose key is `billing-service/...` is permanent. Nothing is mailed. The dead letter topic has the record:
+
+```bash
+scripts/publish samples/attachment-other-prefix.json
+scripts/read-topic email.dlt
+```
+
+Production uses the default credential chain (the ECS task role). The `local` profile sets the LocalStack endpoint, path-style URLs, and the dummy keys `test` / `test`. Those keys are rejected unless an endpoint is set, and an endpoint is rejected without them. The default configuration stores no keys.
+
 ## Failures and retries
 
-SMTP reply codes have three digits. A code starting with 4 means the server refused the message for now and it is worth trying again (the mailbox is busy, or the server asked us to come back later). A code starting with 5 means the server rejected the message and will reject the same message again (no such recipient, or a policy refusal). Connection failures and timeouts are treated like a 4xx: the message never reached a decision. Validation failures, a rejected recipient, an oversized attachment, and template errors are permanent.
+SMTP reply codes have three digits. A code starting with 4 means the server refused the message for now and it is worth trying again (the mailbox is busy, or the server asked us to come back later). A code starting with 5 means the server rejected the message and will reject the same message again (no such recipient, or a policy refusal). Connection failures and timeouts are treated like a 4xx: the message never reached a decision. Validation failures, a rejected recipient, an oversized attachment, a bad attachment reference, an S3 error (temporary), and template errors follow the table in the design. S3 errors do not open the circuit breaker.
 
 ```mermaid
 flowchart LR
@@ -287,7 +351,8 @@ Tests start their own Kafka and Postgres with Testcontainers. Delivery tests use
 src/main/java/com/company/emailservice/
   config/          typed settings, Kafka commits, SMTP pool, capacity split, JWT
   api/             status polling API and per-service poll limit
-  event/           schema validation, code rules, HTML sanitizing
+  event/           schema validation, code rules, HTML sanitizing, attachment references
+  attachment/      S3 download, size caps, temp files, MIME file names
   failure/         classification, retry topics, dead letter topic
   status/          send_status row, dedupe insert, 30 day expiry
   send/            SMTP, rate limiter, bulkhead, circuit breaker
@@ -300,7 +365,9 @@ scripts/publish                    send one event file
 scripts/read-topic                 print a topic, including headers
 scripts/mint-token                 print a one-hour dev JWT for the local API
 scripts/create-topics.sh           the six topics, used by compose
-samples/                           a valid full-content event and an invalid one
+scripts/create-bucket.sh           LocalStack ready-hook for the attachments bucket
+scripts/upload-attachment          upload a local file to <service>/<name>
+samples/                           full-content, invalid, and attachment events
 ```
 
 Packages are by feature, not by layer. The base package is `com.company.emailservice`.

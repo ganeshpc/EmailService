@@ -1,6 +1,7 @@
 package com.company.emailservice;
 
 import com.company.emailservice.config.ApiSettings;
+import com.company.emailservice.config.AttachmentSettings;
 import com.company.emailservice.config.CapacitySettings;
 import com.company.emailservice.config.EmailServiceProperties;
 import com.company.emailservice.config.ProtectionSettings;
@@ -22,6 +23,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 @SpringBootApplication(exclude = UserDetailsServiceAutoConfiguration.class)
 @EnableConfigurationProperties({
     EmailServiceProperties.class,
+    AttachmentSettings.class,
     RetrySettings.class,
     CapacitySettings.class,
     ProtectionSettings.class,

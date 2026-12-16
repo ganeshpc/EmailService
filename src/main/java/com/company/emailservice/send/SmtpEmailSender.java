@@ -1,10 +1,14 @@
 package com.company.emailservice.send;
 
+import com.company.emailservice.attachment.AttachmentNames;
+import com.company.emailservice.attachment.FileBackedSource;
+import com.company.emailservice.attachment.StoredAttachment;
 import com.company.emailservice.config.EmailServiceProperties;
 import com.company.emailservice.event.EmailContent;
 import jakarta.mail.Message;
 import java.util.ArrayList;
 import java.util.List;
+import org.simplejavamail.api.email.ContentTransferEncoding;
 import org.simplejavamail.api.email.Recipient;
 import org.simplejavamail.api.mailer.Mailer;
 import org.simplejavamail.email.EmailBuilder;
@@ -43,8 +47,9 @@ public class SmtpEmailSender {
      *
      * @param content validated full-content event
      * @param sanitizedHtml HTML body with scripts and event handlers removed
+     * @param attachments temp files already checked against the size caps; may be empty
      */
-    public void send(EmailContent content, String sanitizedHtml) {
+    public void send(EmailContent content, String sanitizedHtml, List<StoredAttachment> attachments) {
         String from = content.from() == null || content.from().isBlank()
                 ? properties.smtp.fromAddress
                 : content.from();
@@ -56,6 +61,23 @@ public class SmtpEmailSender {
                 .withRecipients(recipients(content));
         if (content.bodyText() != null && !content.bodyText().isBlank()) {
             email = email.withPlainText(content.bodyText());
+        }
+        if (attachments != null) {
+            for (StoredAttachment attachment : attachments) {
+                // The DataSource opens the file again on every read, so a second
+                // pass inside this send does not see a half-consumed stream.
+                // The third argument is a Content-Description, not the type.
+                // The type is the DataSource's content type. Base64 is forced so
+                // the library does not read the file to choose an encoding.
+                email = email.withAttachment(
+                        attachment.fileName(),
+                        new FileBackedSource(
+                                attachment.file(),
+                                attachment.fileName(),
+                                AttachmentNames.contentType(attachment.contentType())),
+                        null,
+                        ContentTransferEncoding.BASE_64);
+            }
         }
         // false: block until the server accepts the message. The returned future is
         // already complete in that mode, and a failure is thrown as a MailException
