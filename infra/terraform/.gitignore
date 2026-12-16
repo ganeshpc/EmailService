@@ -1,0 +1,25 @@
+# Provider plugins and module cache. Recreated by terraform init.
+.terraform/
+
+# Real state stays in the remote backend (see the commented block in versions.tf).
+*.tfstate
+*.tfstate.*
+.terraform.tfstate.lock.info
+
+# Copy example.tfvars to terraform.tfvars and fill in real values. That copy
+# is gitignored. example.tfvars itself is the placeholder template and is kept.
+*.tfvars
+*.tfvars.json
+!example.tfvars
+
+# Local CLI overrides, never part of the shared stack.
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+crash.log
+crash.*.log
+
+# Built by the archive provider at plan time. The Python source is the file to edit.
+files/*.zip
