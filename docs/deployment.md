@@ -15,7 +15,7 @@ Nothing in that directory is applied from this checkout. There are no AWS creden
 | Task role | Used by the Java process. It can read the attachments bucket, publish to the alarm topic, publish metrics in one CloudWatch namespace, and, only when `enable_msk_iam_auth` is true, connect to MSK. No access keys are created. |
 | Security groups | Tasks accept traffic only from the internal load balancer. Egress is limited to Postgres, the mail server, MSK, DNS, HTTPS, and an optional OpenTelemetry port. |
 | Internal Application Load Balancer | Private address only, in the existing private subnets. Health check is `GET /actuator/health`. |
-| API Gateway HTTP API | JWT authorizer, then a VPC link to that load balancer. Kafka does not pass through the gateway. |
+| API Gateway HTTP API | AWS IAM (SigV4) on every route, then a VPC link to the internal load balancer. Kafka does not pass through the gateway. |
 | RDS Postgres | Private, encrypted, not publicly accessible. RDS stores the master password in Secrets Manager and rotates it. A rotation restarts the tasks. The database security group allows only the tasks. |
 | S3 bucket | Attachments. Public access blocked, encrypted, objects deleted after 30 days. One prefix per publishing service. |
 | Secrets Manager secret | The mail server password. The secret is created empty. Terraform never stores the value. |
@@ -42,7 +42,7 @@ flowchart LR
   sns[SNS alarm topic]
   teams[Microsoft Teams]
 
-  publishers -->|HTTPS and JWT| apigw
+  publishers -->|HTTPS signed with SigV4| apigw
   apigw --> link --> alb --> tasks
   publishers -->|events, not via the API| msk
   msk <-->|consume, retry, dead letter| tasks
@@ -57,7 +57,7 @@ flowchart LR
   sns -.->|Chatbot or a webhook, outside the app| teams
 ```
 
-The execute-api hostname is on the public internet. The JWT authorizer rejects a call with no valid token, and the tasks have no inbound path except the load balancer. A fully private API (an interface VPC endpoint plus a resource policy) is stricter and is not built here. The proxy route forwards every path, including `/actuator`, to a caller who already has a token. Do not enable actuator endpoints that print the environment or a heap dump. The load balancer's health check does not go through the gateway.
+The execute-api hostname is on the public internet. Each route requires a SigV4 signature, and the tasks have no inbound path except the load balancer. The load balancer security group accepts only the VPC link, on port 80. The task security group accepts the load balancer only on 8080. The proxy forwards every path, including `/actuator`, to a caller who may invoke the API. Do not enable actuator endpoints that print the environment or a heap dump. The load balancer's health check calls the tasks directly and does not go through the gateway.
 
 TLS ends at API Gateway. The hop from the gateway to the load balancer is HTTP inside the private subnets. The load balancer security group allows only the VPC link.
 
@@ -143,7 +143,7 @@ Publishers upload to one shared bucket. The object key starts with the publishin
 
 Every name the service binds is in [configuration.md](configuration.md). This module sets the ones that have to match a resource it creates, and leaves the rest at the service defaults.
 
-The operator sets `SPRING_KAFKA_BOOTSTRAPSERVERS`, `EMAILSERVICE_SMTP_HOST`, `EMAILSERVICE_SMTP_USERNAME` and `MANAGEMENT_OTLP_TRACING_ENDPOINT` in `app_environment`. The mail password is `EMAILSERVICE_SMTP_PASSWORD` and the database password is `SPRING_DATASOURCE_PASSWORD`, both injected from Secrets Manager. The API Gateway audience list and `EMAILSERVICE_SECURITY_AUDIENCE` are the same single value (`jwt_audience`). Port 587 selects `SMTP_TLS`. Port 465 selects `SMTPS`.
+The operator sets `SPRING_KAFKA_BOOTSTRAPSERVERS`, `EMAILSERVICE_SMTP_HOST`, `EMAILSERVICE_SMTP_USERNAME` and `MANAGEMENT_OTLP_TRACING_ENDPOINT` in `app_environment`. The mail password is `EMAILSERVICE_SMTP_PASSWORD` and the database password is `SPRING_DATASOURCE_PASSWORD`, both injected from Secrets Manager. The task runs with `EMAILSERVICE_SECURITY_MODE=gateway-iam`. `EMAILSERVICE_SECURITY_IAMCALLERS` is built from `api_callers`. The gateway secret is injected as `EMAILSERVICE_SECURITY_GATEWAYSECRET` and is not a plain environment value. Port 587 selects `SMTP_TLS`. Port 465 selects `SMTPS`.
 
 The task listens on 8080 and 8081. The load balancer and the VPC link use 8080 only, and the health check is `GET /actuator/health`. Port 8081 is Prometheus. Production does not scrape it. `prometheus_scraper_cidr_blocks` defaults to empty, so the task security group does not accept 8081 from anywhere. Metrics for the alarms go to CloudWatch because the task sets `MANAGEMENT_CLOUDWATCH_METRICS_EXPORT_ENABLED=true`.
 
@@ -169,6 +169,48 @@ Teams is not wired unless you opt in. Two AWS-side options, neither of which nee
 
 - AWS Chatbot. A person authorizes the Microsoft Teams tenant once in the AWS Chatbot console, copies the team id, tenant id and channel id, and sets `enable_chatbot_teams` plus those three ids. The channel guardrail is CloudWatch read-only. Leaving it unset would attach AdministratorAccess, which is the provider default, so the variable sets the read-only policy on purpose.
 - An HTTPS webhook (or any other SNS subscription) created outside this module. Unsubscribe and resubscribe there without changing the service.
+
+## Calling the API
+
+A publisher signs the request with SigV4 and the service name `execute-api`. With the AWS CLI credentials of the publisher role:
+
+```bash
+curl --aws-sigv4 "aws:amz:${AWS_REGION}:execute-api" \
+  --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+  -H "x-amz-security-token: $AWS_SESSION_TOKEN" \
+  "$API_ENDPOINT/emails/some-event-id/status"
+```
+
+`$API_ENDPOINT` is the output `api_endpoint`. An AWS SDK does the same signing when the client is built with that role's credentials and the request host is the execute-api hostname. No extra header is required from the caller. The gateway overwrites `x-email-caller-arn` with `$context.identity.userArn` and `x-email-gateway-secret` with the shared secret.
+
+To add a publisher, add one entry to `api_callers`: the service name, then its IAM role ARN. Apply. If the role is in this account and another stack owns it, give that stack the output `api_invoke_policy_arn` and let it attach the policy. Set `attach_api_invoke_policy` only when this stack should attach the policy itself, and only for roles in this account.
+
+A request that skips the gateway cannot present the secret, and the task security group does not accept it on 8080 anyway. The service, in mode `gateway-iam`, accepts the caller ARN only when the secret matches, then maps the role to the service name in `api_callers`.
+
+### Callers in another AWS account
+
+Two AWS pages fix the limit:
+
+- "Control access to HTTP APIs with IAM authorization in API Gateway" says resource policies are not currently supported for HTTP APIs.
+- "How API Gateway resource policies affect authorization workflow" says that when the caller and the API are in different accounts, both the caller's identity policy and an API resource policy must allow the call. If either is silent, the call is denied (Table B). That page describes REST APIs, which can have a resource policy.
+
+This HTTP API cannot attach the resource policy Table B requires. An identity policy in the other account that allows `execute-api:Invoke` is not enough, because there is no resource policy here to allow that account. The supported path is the one in the AWS re:Post article "Provide cross-account IAM authorization for API Gateway HTTP APIs": create a role in this account, attach `api_invoke_policy_arn` to it, trust the other account, and have the publisher call `sts:AssumeRole` and sign with those temporary credentials. The assumed-role ARN is what the gateway puts in `x-email-caller-arn`, so `api_callers` must list that role in this account, not the role in the other account. This module does not create that trust.
+
+The developer guide does not itself spell that AssumeRole workaround. The "not supported directly" conclusion is the two pages above plus that re:Post article. It is not an unverified guess about the missing resource policy. What is unverified here is the live behavior of a cross-account SigV4 call, because this checkout cannot call AWS.
+
+### Rotating the gateway secret
+
+`random_password.gateway` is the value. It is stored in Secrets Manager, copied into the API Gateway integration, and therefore also stored in Terraform state. State for this stack must stay in the encrypted backend.
+
+```bash
+terraform apply -replace=random_password.gateway
+aws ecs update-service \
+  --cluster "$ECS_CLUSTER" \
+  --service "$ECS_SERVICE" \
+  --force-new-deployment
+```
+
+The task definition refers to the secret ARN, not a version, so the new value does not roll the tasks by itself. Until the new tasks are running, the gateway sends a secret the old tasks do not know.
 
 ## How to deploy
 
@@ -224,14 +266,13 @@ terraform fmt -check -recursive
 From the design, still unresolved:
 
 - Kafka is believed to be Amazon MSK. The platform team still has to confirm that, confirm whether authentication is IAM or a username and password, and say who creates the topics and who grants publisher write, including write on the high priority topic.
-- The API Gateway authorizer type is not confirmed (JWT or Lambda), nor which token claim carries the calling service name. This module uses a JWT authorizer and a VPC link to the internal load balancer. The claim is enforced in the service, not in Terraform. Replacing the authorizer is an edit to `apigateway.tf`, not a change to the task.
 - Whether the mail server restricts the From address. A rejection would be a permanent failure in the app. Replace `smtp_from_address` (`notification@companyname.com`) with the real company address.
 - The event JSON schema still has to be shared with publishing teams.
 
 Also required before apply, from this module:
 
 - An existing VPC, private subnets in two Availability Zones, and NAT or the VPC endpoints listed above.
-- A real JWT issuer and audience.
+- The `api_callers` map, one entry per publishing service.
 - The mail server CIDR, port 587 or 465, and `EMAILSERVICE_SMTP_HOST` plus `EMAILSERVICE_SMTP_USERNAME` in `app_environment`.
 - A Postgres engine version the region actually offers. The default `16` may need a full minor version.
 - The container image, `curl`, and a health endpoint that does not report down solely because SMTP is down.
@@ -256,7 +297,7 @@ Also required before apply, from this module:
 | `rotation.tf` | EventBridge rule and Lambda that restart tasks when the database password's current version changes. |
 | `files/db_password_redeploy.py` | The function that rotation deploys. |
 | `alb.tf` | Internal load balancer and the actuator health check. |
-| `apigateway.tf` | HTTP API, VPC link, JWT authorizer. The open authorizer decision is commented here. |
+| `apigateway.tf` | HTTP API, VPC link, IAM authorization, and the two request headers. |
 | `ecs.tf` | Cluster, task definition, fixed-count service. |
 | `alarms.tf` | SNS topic and the five alarms. |
 | `chatbot.tf` | Optional Teams channel. |

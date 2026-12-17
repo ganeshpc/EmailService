@@ -100,9 +100,10 @@ resource "aws_ecs_task_definition" "service" {
       # when the task starts. A later rotation does not update a running task.
       # rotation.tf replaces the tasks when the database password's current
       # version changes. They are not in app_environment, and they are not in
-      # the Terraform state as values. The database valueFrom suffix
-      # ":password::" reads the AWSCURRENT password field. The mail secret is a
-      # plain string.
+      # the task definition as plain text. The gateway secret's value is in
+      # Terraform state because API Gateway stores it on the integration. The
+      # database valueFrom suffix ":password::" reads the AWSCURRENT password
+      # field. The mail secret is a plain string. The gateway secret is too.
       secrets = [
         {
           name      = var.smtp_password_env_name
@@ -111,6 +112,10 @@ resource "aws_ecs_task_definition" "service" {
         {
           name      = var.db_password_env_name
           valueFrom = "${one(aws_db_instance.postgres.master_user_secret).secret_arn}:password::"
+        },
+        {
+          name      = "EMAILSERVICE_SECURITY_GATEWAYSECRET"
+          valueFrom = aws_secretsmanager_secret.gateway.arn
         }
       ]
 

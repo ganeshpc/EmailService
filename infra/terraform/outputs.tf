@@ -28,10 +28,16 @@ output "alb_dns_name" {
   value       = aws_lb.service.dns_name
 }
 
-# Callers send HTTPS here with a bearer token. The hostname is on the public internet; the authorizer rejects calls with no valid token.
+# Publishers sign HTTPS requests to this host with SigV4. The hostname is on the public internet.
 output "api_endpoint" {
-  description = "Base URL of the HTTP API."
+  description = "Base URL of the HTTP API. Callers sign requests with SigV4."
   value       = aws_apigatewayv2_api.service.api_endpoint
+}
+
+# Give this ARN to the team that owns a publisher role in this account. They attach it. This module does not attach it unless attach_api_invoke_policy is true.
+output "api_invoke_policy_arn" {
+  description = "Customer-managed policy that allows execute-api:Invoke on this API."
+  value       = aws_iam_policy.invoke_api.arn
 }
 
 output "rds_address" {
@@ -71,7 +77,7 @@ output "task_role_arn" {
 }
 
 output "execution_role_arn" {
-  description = "Role the ECS agent uses to pull the image, write logs and read the two injected secrets."
+  description = "Role the ECS agent uses to pull the image, write logs and read the injected secrets."
   value       = aws_iam_role.execution.arn
 }
 

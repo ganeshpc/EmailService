@@ -44,34 +44,36 @@ locals {
   # 587 is STARTTLS. 465 is TLS from the first byte. mail_server_port only allows those two.
   smtp_transport = var.mail_server_port == 465 ? "SMTPS" : "SMTP_TLS"
 
+  # roleArn=serviceName pairs, comma-separated, as the service parses them.
+  # Map keys are sorted, so the string does not change between plans.
+  iam_callers = join(",", [for name, arn in var.api_callers : "${arn}=${name}"])
+
   # Settings this stack knows, under the names the service actually binds.
   # merge() lets these win over the same keys in var.app_environment.
-  # The gateway and the service check the same single audience. jwt_audience
-  # is a list because API Gateway wants a list; the service property is one string.
   managed_environment = {
-    EMAILSERVICE_CAPACITY_INSTANCES                     = tostring(var.desired_count)
-    EMAILSERVICE_SMTP_PORT                              = tostring(var.mail_server_port)
-    EMAILSERVICE_SMTP_TRANSPORT                         = local.smtp_transport
-    EMAILSERVICE_SMTP_FROMADDRESS                       = var.smtp_from_address
-    SPRING_DATASOURCE_URL                               = "jdbc:postgresql://${aws_db_instance.postgres.address}:${aws_db_instance.postgres.port}/${aws_db_instance.postgres.db_name}?sslmode=require"
-    SPRING_DATASOURCE_USERNAME                          = var.db_username
-    EMAILSERVICE_ATTACHMENTS_BUCKET                     = aws_s3_bucket.attachments.bucket
-    EMAILSERVICE_ATTACHMENTS_REGION                     = var.aws_region
-    EMAILSERVICE_OBSERVABILITY_ALERTTOPICARN            = aws_sns_topic.alerts.arn
-    EMAILSERVICE_OBSERVABILITY_ALERTREGION              = var.aws_region
-    EMAILSERVICE_OBSERVABILITY_METRICSPORT              = tostring(local.metrics_port)
-    EMAILSERVICE_TOPICS_NORMAL                          = var.kafka_topic_names.normal
-    EMAILSERVICE_TOPICS_HIGH                            = var.kafka_topic_names.high
-    EMAILSERVICE_TOPICS_RETRY30S                        = var.kafka_topic_names.retry_30s
-    EMAILSERVICE_TOPICS_RETRY5M                         = var.kafka_topic_names.retry_5m
-    EMAILSERVICE_TOPICS_RETRY1H                         = var.kafka_topic_names.retry_1h
-    EMAILSERVICE_TOPICS_DLT                             = var.kafka_topic_names.dead_letter
-    EMAILSERVICE_CONSUMERGROUPPREFIX                    = var.kafka_consumer_group
-    SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUERURI = var.jwt_issuer
-    EMAILSERVICE_SECURITY_AUDIENCE                      = one(var.jwt_audience)
-    MANAGEMENT_CLOUDWATCH_METRICS_EXPORT_ENABLED        = "true"
-    MANAGEMENT_CLOUDWATCH_METRICS_EXPORT_NAMESPACE      = var.app_metrics_namespace
-    MANAGEMENT_TRACING_SAMPLING_PROBABILITY             = tostring(var.tracing_sampling_probability)
+    EMAILSERVICE_CAPACITY_INSTANCES                = tostring(var.desired_count)
+    EMAILSERVICE_SMTP_PORT                         = tostring(var.mail_server_port)
+    EMAILSERVICE_SMTP_TRANSPORT                    = local.smtp_transport
+    EMAILSERVICE_SMTP_FROMADDRESS                  = var.smtp_from_address
+    SPRING_DATASOURCE_URL                          = "jdbc:postgresql://${aws_db_instance.postgres.address}:${aws_db_instance.postgres.port}/${aws_db_instance.postgres.db_name}?sslmode=require"
+    SPRING_DATASOURCE_USERNAME                     = var.db_username
+    EMAILSERVICE_ATTACHMENTS_BUCKET                = aws_s3_bucket.attachments.bucket
+    EMAILSERVICE_ATTACHMENTS_REGION                = var.aws_region
+    EMAILSERVICE_OBSERVABILITY_ALERTTOPICARN       = aws_sns_topic.alerts.arn
+    EMAILSERVICE_OBSERVABILITY_ALERTREGION         = var.aws_region
+    EMAILSERVICE_OBSERVABILITY_METRICSPORT         = tostring(local.metrics_port)
+    EMAILSERVICE_TOPICS_NORMAL                     = var.kafka_topic_names.normal
+    EMAILSERVICE_TOPICS_HIGH                       = var.kafka_topic_names.high
+    EMAILSERVICE_TOPICS_RETRY30S                   = var.kafka_topic_names.retry_30s
+    EMAILSERVICE_TOPICS_RETRY5M                    = var.kafka_topic_names.retry_5m
+    EMAILSERVICE_TOPICS_RETRY1H                    = var.kafka_topic_names.retry_1h
+    EMAILSERVICE_TOPICS_DLT                        = var.kafka_topic_names.dead_letter
+    EMAILSERVICE_CONSUMERGROUPPREFIX               = var.kafka_consumer_group
+    EMAILSERVICE_SECURITY_MODE                     = "gateway-iam"
+    EMAILSERVICE_SECURITY_IAMCALLERS               = local.iam_callers
+    MANAGEMENT_CLOUDWATCH_METRICS_EXPORT_ENABLED   = "true"
+    MANAGEMENT_CLOUDWATCH_METRICS_EXPORT_NAMESPACE = var.app_metrics_namespace
+    MANAGEMENT_TRACING_SAMPLING_PROBABILITY        = tostring(var.tracing_sampling_probability)
   }
 
   # Empty unless IAM auth is on. An empty value in the service means plaintext.

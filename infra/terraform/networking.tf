@@ -129,9 +129,11 @@ resource "aws_vpc_security_group_egress_rule" "service_to_otlp" {
   to_port           = var.otlp_exporter_port
 }
 
-# Internal load balancer. Only the API Gateway VPC link may connect, and only on
-# HTTP. TLS ends at API Gateway. The private network plus this group is what
-# keeps the load balancer off the public internet.
+# Internal load balancer. Its only ingress rule is the one below: the VPC link
+# security group, on listener port 80. The tasks listen on 8080, and their only
+# API ingress is the load balancer security group. A caller cannot open 8080
+# on a task, or port 80 on the load balancer, except through the gateway.
+# TLS ends at API Gateway.
 resource "aws_security_group" "alb" {
   name                   = "${local.name}-alb"
   description            = "Internal load balancer. Inbound only from the API Gateway VPC link."
