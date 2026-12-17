@@ -1,6 +1,7 @@
 package com.company.emailservice;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.hamcrest.Matchers.nullValue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -9,12 +10,19 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.company.emailservice.api.PollRateLimiter;
 import com.company.emailservice.send.ProtectedSend;
+import com.company.emailservice.status.Claim;
+import com.company.emailservice.status.Claimed;
 import com.company.emailservice.status.SendStatusRepository;
 import com.company.emailservice.status.StatusExpiryJob;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.time.Duration;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -109,7 +117,73 @@ class StatusApiTest {
                 .andExpect(jsonPath("$.status").value("FAILED"))
                 .andExpect(jsonPath("$.failureReason").value("rejected"))
                 .andExpect(jsonPath("$.createdAt").value("2026-12-17T12:00:00Z"))
-                .andExpect(jsonPath("$.updatedAt").value("2026-12-17T12:00:00Z"));
+                .andExpect(jsonPath("$.updatedAt").value("2026-12-17T12:00:00Z"))
+                .andExpect(jsonPath("$.messageId").value(nullValue()));
+    }
+
+    /**
+     * Scenario: one row stored a Message-ID and another, failed without a claim, has none.
+     * Expected: the single-status document and the failures page both return {@code messageId},
+     * including a JSON null when the column is null.
+     */
+    @Test
+    void statusAndFailuresExposeMessageId() throws Exception {
+        Instant at = Instant.parse("2026-12-17T12:00:00Z");
+        String stored = "<aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee@companyname.com>";
+        insert("with-id", "order-service", "FAILED", "rejected", at, at);
+        jdbc.update("UPDATE send_status SET message_id = ? WHERE event_id = ?", stored, "with-id");
+        insert("no-id", "order-service", "FAILED", "before claim", at.plusSeconds(1), at.plusSeconds(1));
+
+        http.perform(get("/emails/with-id/status").header("Authorization", bearer("order-service")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.messageId").value(stored));
+        http.perform(get("/emails/no-id/status").header("Authorization", bearer("order-service")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.messageId").value(nullValue()));
+        http.perform(get("/emails/failures")
+                        .param("from", "2026-12-17T00:00:00Z")
+                        .param("to", "2026-12-18T00:00:00Z")
+                        .header("Authorization", bearer("order-service")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].eventId").value("no-id"))
+                .andExpect(jsonPath("$.items[0].messageId").value(nullValue()))
+                .andExpect(jsonPath("$.items[1].eventId").value("with-id"))
+                .andExpect(jsonPath("$.items[1].messageId").value(stored));
+    }
+
+    /**
+     * Scenario: two claims race on a PENDING row whose message_id is still NULL.
+     * Expected: both return the same id, and that id is the one stored. The
+     * conditional update is what keeps the second writer from replacing the first.
+     */
+    @Test
+    void twoClaimsOfALegacyNullRowShareOneMessageId() throws Exception {
+        jdbc.update(
+                """
+                INSERT INTO send_status (event_id, source_service, status, created_at, updated_at)
+                VALUES ('legacy-race', 'order-service', 'PENDING', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                """);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            CyclicBarrier barrier = new CyclicBarrier(2);
+            java.util.concurrent.Callable<String> claim = () -> {
+                barrier.await(5, TimeUnit.SECONDS);
+                Claimed claimed = statuses.claim("legacy-race", "order-service", null);
+                assertThat(claimed.outcome()).isEqualTo(Claim.RESUME);
+                return claimed.messageId();
+            };
+            Future<String> left = pool.submit(claim);
+            Future<String> right = pool.submit(claim);
+            String first = left.get(10, TimeUnit.SECONDS);
+            String second = right.get(10, TimeUnit.SECONDS);
+            assertThat(first).isEqualTo(second).matches(
+                    "<[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}@companyname\\.com>");
+            assertThat(jdbc.queryForObject(
+                    "SELECT message_id FROM send_status WHERE event_id = 'legacy-race'", String.class))
+                    .isEqualTo(first);
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     /**

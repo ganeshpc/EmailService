@@ -20,6 +20,7 @@ Do not activate the `local` profile in production. It installs a dev HMAC key.
 | `email-service.smtp.username` | `EMAILSERVICE_SMTP_USERNAME` | empty | Required when the server authenticates. |
 | `email-service.smtp.password` | `EMAILSERVICE_SMTP_PASSWORD` | empty | Required with the username. From Secrets Manager. Not logged. |
 | `email-service.smtp.from-address` | `EMAILSERVICE_SMTP_FROMADDRESS` | `notification@companyname.com` | Set the real company address. |
+| `email-service.smtp.message-id-domain` | `EMAILSERVICE_SMTP_MESSAGEIDDOMAIN` | domain of `from-address` | Optional hostname in the generated Message-ID (`<uuid@domain>`). Empty uses the domain of the from address. A value that is not a hostname fails startup. |
 | `email-service.capacity.instances` | `EMAILSERVICE_CAPACITY_INSTANCES` | `4` | Required to match the ECS task count (3 or 4). The rate and SMTP pool are `total / instances`. |
 | `email-service.topics.normal` | `EMAILSERVICE_TOPICS_NORMAL` | `email.events.normal` | Set only if the platform named it differently. |
 | `email-service.topics.high` | `EMAILSERVICE_TOPICS_HIGH` | `email.events.high` | Same. |
@@ -48,7 +49,7 @@ Do not activate the `local` profile in production. It installs a dev HMAC key.
 
 ## MSK with IAM
 
-Preferred Kafka authentication. The task role signs the connection. No Kafka password.
+Decided Kafka authentication. The task role signs the connection. No Kafka password. Who creates the topics and grants publisher write is still open.
 
 Either:
 

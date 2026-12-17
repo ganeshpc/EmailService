@@ -283,7 +283,9 @@ class ProtectionTest {
                         List.of("ganesh@example.com"), List.of(), List.of(),
                         "Subject " + id, "<p>Hello</p>", null, "normal", List.of(), null, null, null);
                 protectedSend.ensureCapacity("normal");
-                protectedSend.send(content, "<p>Hello</p>", List.of());
+                protectedSend.send(
+                        content, "<p>Hello</p>", List.of(),
+                        "<00000000-0000-4000-8000-000000000001@companyname.com>");
                 return null;
             });
         }

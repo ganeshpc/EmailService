@@ -10,7 +10,7 @@ Kafka can deliver a message more than once. Two instances can also read differen
 
 - A new row is `PENDING`. This attempt continues.
 - A row that is already `SENT` or `FAILED` is finished. This attempt sends nothing and commits the offset.
-- A row that is still `PENDING` means a previous attempt did not finish (the process died, or the send failed and a retry is resuming it). This attempt continues that row.
+- A row that is still `PENDING` means a previous attempt did not finish (the process died, or the send failed and a retry is resuming it). This attempt continues that row, and it reuses the Message-ID stored on the row.
 
 The Kafka message key is the same event id, so a redelivery of one event stays on the same partition. That is not what makes the send idempotent. The row is.
 
@@ -18,11 +18,15 @@ The Kafka message key is the same event id, so a redelivery of one event stays o
 
 At-least-once means the service would rather send a duplicate than lose an event. Exactly-once would mean "accepted by the mail server" and "row marked `SENT`" commit together. SMTP and Postgres cannot do that.
 
-[`EmailEventProcessor`](../src/main/java/com/company/emailservice/consumer/EmailEventProcessor.java) marks the row `SENT` only after the mail server accepts the message, and commits the Kafka offset only after that update (and after any retry or dead-letter publish has been acknowledged). A crash in the gap after SMTP acceptance and before the `SENT` update leaves the row `PENDING`. The next delivery sends again. A crash after a retry publish is acknowledged and before the offset commit can put a second copy on the retry topic. Both are visible. The service does not drop the event to avoid them.
+[`EmailEventProcessor`](../src/main/java/com/company/emailservice/consumer/EmailEventProcessor.java) marks the row `SENT` only after the mail server accepts the message, and commits the Kafka offset only after that update (and after any retry or dead-letter publish has been acknowledged). A crash in the gap after SMTP acceptance and before the `SENT` update leaves the row `PENDING`. The next delivery sends again. The same thing happens when the SMTP connection drops after the message body has been sent and before the server's 250 reply arrives: the server may already have the message, and the retry sends it again.
+
+A Message-ID is a header on the email. It looks like `<3f1c2a7e-9b04-4d55-8e21-0a6c9b7e4d18@companyname.com>`: angle brackets, a random id, `@`, and a domain. Mailbox providers can use that header to notice that two deliveries are the same message. Gmail often hides the second copy. A server that ignores the header, or replaces it with one of its own, does not hide the duplicate. The send still happens, and nothing else about the retry changes.
+
+The service makes the Message-ID itself. Publishers do not supply one. [`MessageIds`](../src/main/java/com/company/emailservice/status/MessageIds.java) builds `<uuid@domain>`. The domain is `email-service.smtp.message-id-domain` when that is set, and otherwise the domain of the configured from address. A value that is not a hostname fails startup. The id is chosen when the `PENDING` row is claimed and written by that same insert, so the normal path does not take another database round trip. A retry that continues the row reads the stored `message_id` and puts that header on the next attempt. A `PENDING` row from before the column existed has NULL. The resume assigns one with an update that matches only while the column is still null, then reads the column back, so two instances cannot send that event with two different ids. Rows expire after 30 days. A publisher that reuses an old event id after that gets a new row and a new random Message-ID.
+
+A crash after a retry publish is acknowledged and before the offset commit can put a second copy on the retry topic. That copy is visible. The service does not drop the event to avoid these gaps.
 
 A database outage or a failed Kafka publish is not turned into a dead letter. The processor throws, the error handler waits, and Kafka delivers the same record again.
-
-The design text says "skip if already seen". That would also skip a `PENDING` row left by a crash. The code continues a `PENDING` row and skips only `SENT` and `FAILED`.
 
 ## The claim check pattern
 

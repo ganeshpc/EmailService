@@ -146,11 +146,13 @@ public class EmailServiceProperties {
         public int maxAttachmentBytes = 10_485_760;
 
         /**
-         * Largest sum of attachments on one email, in bytes. Default 20971520
-         * (20 * 1024 * 1024). The parser applies it to declared {@code sizeBytes}.
-         * The store applies it to the real object sizes.
+         * Largest sum of attachments on one email, in bytes. Default 17825792
+         * (17 * 1024 * 1024). The company mail server rejects a message over 25 MB
+         * as transmitted. Base64 and the line breaks add about 37 percent, so this
+         * raw cap stays under that limit. The parser applies it to declared
+         * {@code sizeBytes}. The store applies it to the real object sizes.
          */
-        public long maxAttachmentsTotalBytes = 20_971_520L;
+        public long maxAttachmentsTotalBytes = 17L * 1024 * 1024;
 
         /** @return the body cap in bytes */
         public int getMaxBodyBytes() { return maxBodyBytes; }
@@ -200,6 +202,13 @@ public class EmailServiceProperties {
          */
         public String fromAddress = "notification@companyname.com";
 
+        /**
+         * Hostname in the Message-ID this service generates ({@code <uuid@domain>}).
+         * Blank uses the domain of {@link #fromAddress}. Publishers never supply a
+         * Message-ID. A value that is not a hostname fails startup, because every
+         * later id would be unusable. Default blank. Unit: a hostname, not a number.
+         */
+        public String messageIdDomain = "";
 
         /**
          * How long a new TCP connection may take. Default 5 seconds. A hung connect
@@ -250,6 +259,10 @@ public class EmailServiceProperties {
         public String getFromAddress() { return fromAddress; }
         /** @param fromAddress default From address from configuration */
         public void setFromAddress(String fromAddress) { this.fromAddress = fromAddress; }
+        /** @return the Message-ID domain, blank when the from-address domain is used */
+        public String getMessageIdDomain() { return messageIdDomain; }
+        /** @param messageIdDomain hostname from configuration, or blank to derive one */
+        public void setMessageIdDomain(String messageIdDomain) { this.messageIdDomain = messageIdDomain; }
         /** @return the TCP connect timeout */
         public Duration getConnectTimeout() { return connectTimeout; }
         /** @param connectTimeout connect timeout from configuration */

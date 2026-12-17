@@ -19,6 +19,7 @@ public enum Claim {
      * The row was already there and still PENDING. A previous attempt crashed or
      * the send failed before the status was updated, so this attempt continues.
      * That can send a second email if the first one actually reached the server.
+     * The continued attempt reuses the Message-ID already stored on the row.
      * See the class comment on {@link SendStatusRepository}.
      */
     RESUME,

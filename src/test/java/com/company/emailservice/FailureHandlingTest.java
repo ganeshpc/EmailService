@@ -17,6 +17,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.LoggerFactory;
 import com.company.emailservice.smtp.ScriptedSmtpServer;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -410,6 +411,103 @@ class FailureHandlingTest {
         assertThat(header(dead, FailureHeaders.KIND)).isEqualTo("VALIDATION");
         await().atMost(Duration.ofSeconds(20)).until(() -> normalCommitted() > beforeOffset);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM send_status", Long.class)).isEqualTo(beforeRows);
+    }
+
+    /**
+     * Scenario: the server reads the whole DATA and answers 451 the first time,
+     * then 250 on the retry.
+     * Expected: both received payloads carry the same Message-ID, and that value
+     * is the one stored on the row. The first reply is the ambiguous case: the
+     * message may already have been accepted even though the client saw a failure.
+     */
+    @Test
+    void ambiguousSmtpFailureRetriesWithTheSameMessageId() throws Exception {
+        String eventId = "ambiguous-msgid";
+        SMTP.failDataNext(451, "4.3.0 ambiguous after data");
+        publish(eventId, event(eventId, "normal"));
+
+        awaitStatus(eventId, "SENT");
+        List<String> payloads = payloadsFor(eventId);
+        assertThat(payloads).hasSize(2);
+        List<String> first = messageIdHeaders(payloads.get(0));
+        List<String> second = messageIdHeaders(payloads.get(1));
+        assertThat(first).hasSize(1);
+        assertThat(second).containsExactlyElementsOf(first);
+        assertThat(messageIdOf(eventId)).isEqualTo(first.get(0));
+        assertThat(first.get(0)).matches(MESSAGE_ID_SHAPE);
+    }
+
+    /**
+     * Scenario: a PENDING row already holds a Message-ID, and the event is delivered again.
+     * Expected: the mail is sent with that stored id, and the column is not replaced.
+     */
+    @Test
+    void resumedPendingRowSendsTheStoredMessageId() throws Exception {
+        String eventId = "resume-stored-id";
+        String stored = "<aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee@companyname.com>";
+        insertPending(eventId, stored);
+        publish(eventId, event(eventId, "normal"));
+
+        awaitStatus(eventId, "SENT");
+        assertThat(messageIdOf(eventId)).isEqualTo(stored);
+        assertThat(payloadsFor(eventId)).hasSize(1);
+        assertThat(messageIdHeaders(payloadsFor(eventId).get(0))).containsExactly(stored);
+    }
+
+    /**
+     * Scenario: a PENDING row from before the message_id column was filled (NULL).
+     * Expected: the resume assigns one id, stores it, and the sent message uses that id.
+     */
+    @Test
+    void legacyPendingRowIsAssignedOneMessageId() throws Exception {
+        String eventId = "resume-legacy-null";
+        insertPending(eventId, null);
+        publish(eventId, event(eventId, "normal"));
+
+        awaitStatus(eventId, "SENT");
+        String stored = messageIdOf(eventId);
+        assertThat(stored).matches(MESSAGE_ID_SHAPE);
+        assertThat(payloadsFor(eventId)).hasSize(1);
+        assertThat(messageIdHeaders(payloadsFor(eventId).get(0))).containsExactly(stored);
+    }
+
+    private static final String MESSAGE_ID_SHAPE =
+            "<[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}@companyname\\.com>";
+
+    /** DATA bodies whose subject names this event, in arrival order. */
+    private static List<String> payloadsFor(String eventId) {
+        return SMTP.dataPayloads().stream().filter(body -> body.contains("Subject " + eventId)).toList();
+    }
+
+    /** Message-ID header values in one raw DATA body. A missing header is an empty list. */
+    private static List<String> messageIdHeaders(String data) {
+        List<String> ids = new ArrayList<>();
+        for (String line : data.split("\n", -1)) {
+            if (line.regionMatches(true, 0, "Message-ID:", 0, "Message-ID:".length())) {
+                ids.add(line.substring("Message-ID:".length()).trim());
+            }
+        }
+        return ids;
+    }
+
+    /** A PENDING row the next delivery should resume. {@code messageId} null is a legacy row. */
+    private void insertPending(String eventId, String messageId) {
+        jdbc.update(
+                """
+                INSERT INTO send_status
+                    (event_id, source_service, correlation_id, status, message_id, created_at, updated_at)
+                VALUES (?, 'order-service', NULL, 'PENDING', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                """,
+                eventId, messageId);
+    }
+
+    /** The stored Message-ID, or null when the column is null. */
+    private String messageIdOf(String eventId) {
+        List<String> ids = jdbc.query(
+                "SELECT message_id FROM send_status WHERE event_id = ?",
+                (rs, row) -> rs.getString(1),
+                eventId);
+        return ids.isEmpty() ? null : ids.get(0);
     }
 
     private void publish(String eventId, String json) throws Exception {

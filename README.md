@@ -63,10 +63,10 @@ One event moves through [`EmailEventProcessor`](src/main/java/com/company/emails
 1. Validate the JSON against `src/main/resources/schemas/email-event.schema.json`, then the rules the schema cannot express, and sanitize HTML when the body is full content.
 2. If the event is sendable, check per-service fairness. Over the share, park it on `email.retry.30s` and commit. No permit is taken.
 3. Take a send permit, high mail first. An open circuit breaker, or no permit within a second, leaves the offset uncommitted. No status row is written.
-4. Insert a `PENDING` row keyed by the event id. A row that is already `SENT` or `FAILED` stops here. Nothing is rendered and nothing is downloaded.
+4. Insert a `PENDING` row keyed by the event id, and store a Message-ID generated here on that same insert. A row that is already `SENT` or `FAILED` stops here. A `PENDING` row is continued and keeps the stored Message-ID. Nothing is rendered and nothing is downloaded when the row is already finished.
 5. In template mode, load that version and render it. Full content skips this step.
 6. Stream each attachment from S3 into a temp file.
-7. Send through the bulkhead and the SMTP pool. Delete the temp files either way.
+7. Send through the bulkhead and the SMTP pool. The message carries the Message-ID stored on the row. Delete the temp files either way.
 8. Mark the row `SENT` only after the mail server accepts the message, then commit the Kafka offset.
 
 A validation or template failure is `FAILED` and is published to `email.dlt`. No mail is sent. The offset is committed only after that publish is acknowledged and the row is updated.
@@ -224,7 +224,7 @@ Template mode requires `templateId`, `templateVersion`, and `data`, and must not
 Rules the schema cannot express, enforced in code:
 
 - `bodyHtml` is at most 500 KB, measured as 512000 bytes (`500 * 1024`).
-- Declared attachment sizes add up to at most 20 MB, and each file to at most 10 MB. The download checks the real object size again.
+- Declared attachment sizes add up to at most 17 MB (17825792 bytes), and each file to at most 10 MB. The download checks the real object size again. The mail server rejects a message over 25 MB as transmitted, and base64 plus line breaks inflate attachments by about 37 percent, so the raw cap is 17 MB.
 - Trace context travels in Kafka headers, not in the body.
 
 Sample files live in `samples/`. `samples/invalid-missing-to.json` is a permanent failure: a `FAILED` row, no mail, and a record on `email.dlt`.
@@ -241,9 +241,9 @@ The event id is the idempotency key. [`SendStatusRepository`](src/main/java/com/
 - `PENDING`: a previous attempt did not finish. Try again.
 - No usable id: publish to the dead letter topic, commit, and write no row, so the partition is not stuck.
 
-You will not get a second email after a success or a permanent failure has been saved. You can still get two if the process dies after the mail server has accepted the message and before the `SENT` update is saved. SMTP and the database cannot commit as one action. The service is at-least-once. See [docs/concepts.md](docs/concepts.md#at-least-once-delivery).
+You will not get a second email after a success or a permanent failure has been saved. You can still get two if the process dies after the mail server has accepted the message and before the `SENT` update is saved, or if the SMTP connection drops after the message body and before the 250 reply. SMTP and the database cannot commit as one action. The service is at-least-once.
 
-The design's processing section says "skip if already seen." That would also skip a `PENDING` row left by a crash. The code continues a `PENDING` row, because that is the row a crash leaves behind.
+A Message-ID is a header on the email, shaped like `<random-uuid@domain>`. The service generates it, stores it on the status row when the row is claimed, and puts that same header on every send attempt of the event. A mailbox that deduplicates on Message-ID (Gmail often does) hides the second copy. A server that ignores or rewrites the header does not. See [docs/concepts.md](docs/concepts.md#at-least-once-delivery).
 
 Kafka offsets are committed by hand, and only after the status row is durable and any retry or dead-letter publish has been acknowledged. A database outage or a failed publish does not commit and does not dead-letter the event. The error handler waits and Kafka delivers it again.
 
@@ -477,7 +477,7 @@ The configured bucket is the only one an event may name (`email-service.attachme
 
 Each publisher uploads under its own prefix, and the key must start with `<sourceService>/`. A key with an empty, `.`, or `..` segment is refused too, so `order-service/../billing-service/file` cannot sneak out. This is permanent. There is one bucket and one IAM role that can read every prefix. The prefix is the only thing that ties an object to the publisher. Without it, `order-service` could attach `billing-service/payroll.csv` and mail it out.
 
-Size caps are 10 MB per file and 20 MB per email (`email-service.limits.max-attachment-bytes` and `max-attachments-total-bytes`). The parser adds up declared `sizeBytes` first. The download then reads the real size with `HeadObject` and checks it against both caps and, when `sizeBytes` is present, against that declaration. A mismatch or an over-cap object is permanent, and the body is not downloaded. The same caps are applied again while the bytes are copied, so an object that grows between the size check and the download cannot land a larger file on disk.
+Size caps are 10 MB per file and 17 MB per email (`email-service.limits.max-attachment-bytes` and `max-attachments-total-bytes`, 17825792 bytes). The mail server rejects a message over 25 MB as transmitted. Base64 and line breaks inflate attachments by about 37 percent, so a raw total of 17 MB stays under that limit. The parser adds up declared `sizeBytes` first. The download then reads the real size with `HeadObject` and checks it against both caps and, when `sizeBytes` is present, against that declaration. A mismatch or an over-cap object is permanent, and the body is not downloaded. The same caps are applied again while the bytes are copied, so an object that grows between the size check and the download cannot land a larger file on disk.
 
 The copy uses one 8 KB buffer into a temp file. The file is what the mail library reads, and it can be read twice in the same send (a stream from S3 cannot be rewound). The file's name is a random id, not the publisher's file name. The directory is `email-service.attachments.temp-dir` (default `${java.io.tmpdir}/email-service-attachments`). The file is deleted when the send returns, including when the send throws. Files named `es-att-*` left by a crash are deleted at startup.
 
@@ -532,7 +532,7 @@ The claim that names the calling service is `email-service.security.service-name
 
 Template GET and preview use one 404 for a missing version and for another service's template (`No template for that id and version.`). Registration is the exception: 409 tells the caller the id is already claimed, without naming the owner. Template routes are not on the poll limiter. Curl examples are in [Templates](#templates).
 
-A non-owner and an unknown event id both get 404 with the same problem body (`No status for that event.`). Status values are `PENDING`, `SENT`, and `FAILED`. `updatedAt` is when the status last changed. `createdAt` is when the row was claimed. `failureReason` is null unless the row is `FAILED`. `SENT` means the mail server accepted the message.
+A non-owner and an unknown event id both get 404 with the same problem body (`No status for that event.`). Status values are `PENDING`, `SENT`, and `FAILED`. `updatedAt` is when the status last changed. `createdAt` is when the row was claimed. `failureReason` is null unless the row is `FAILED`. `messageId` is the Message-ID header stored for that event, or null when the row has none (a row from before that column existed, or a failure that never claimed a row). The same field is on each item in the failures page. `SENT` means the mail server accepted the message.
 
 `from` and `to` are required ISO-8601 instants, inclusive. `to - from` may be at most 7 days (`email-service.api.max-range`). Omit `status` and the filter is `FAILED`. `PENDING` and `SENT` are allowed, so a publisher can look for stuck sends. `page` starts at 0. `size` defaults to 50 and must be from 1 to 100. Rows are newest `updatedAt` first, then `event_id`. The page has no total count. A full page means ask for the next one. The query uses the `(source_service, updated_at)` index.
 
@@ -566,7 +566,7 @@ LOGGING_STRUCTURED_FORMAT_CONSOLE=logstash ./mvnw spring-boot:run -Dspring-boot.
 
 MDC is a map stored on the thread. Every log line written on that thread can include it. At the start of each event the service puts in `eventId`, `sourceService`, `correlationId`, and `templateId` when the event names a template. The map is cleared when handling finishes. See [docs/concepts.md](docs/concepts.md#mdc-logging-context).
 
-Each state is one line, and the message is the state name: `received`, `validated`, `rendered`, `sent`, `failed`, `retried`, `deferred`, `dead lettered`, `refused-by-breaker`, `no-permit`. A failure also has `reason`, `smtpReply` (the code, or `-`), and `bucket`. A retry also has `attempt` and `nextTopic`. A deferral has `nextTopic` and is not a failure.
+Each state is one line, and the message is the state name: `received`, `validated`, `rendered`, `sent`, `failed`, `retried`, `deferred`, `dead lettered`, `refused-by-breaker`, `no-permit`. A `sent` line also has `messageId`, the header stored for that event. A failure also has `reason`, `smtpReply` (the code, or `-`), and `bucket`. A retry also has `attempt` and `nextTopic`. A deferral has `nextTopic` and is not a failure.
 
 ### Metrics
 
@@ -662,7 +662,7 @@ Tests start their own Kafka and Postgres with Testcontainers. Delivery tests use
 ./mvnw verify
 ```
 
-`./mvnw -q verify` is the same suite without the progress log. The suite is 148 tests.
+`./mvnw -q verify` is the same suite without the progress log. The suite is 159 tests.
 
 ## Project layout
 

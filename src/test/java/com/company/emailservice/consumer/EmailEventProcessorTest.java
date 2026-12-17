@@ -36,6 +36,7 @@ import java.time.Clock;
 import io.micrometer.observation.ObservationRegistry;
 import com.company.emailservice.send.SendPermitUnavailableException;
 import com.company.emailservice.status.Claim;
+import com.company.emailservice.status.Claimed;
 import com.company.emailservice.status.SendStatusRepository;
 import com.company.emailservice.template.RenderedEmail;
 import com.company.emailservice.template.TemplateRenderer;
@@ -57,6 +58,9 @@ import org.springframework.kafka.support.Acknowledgment;
 class EmailEventProcessorTest {
 
     private static final String EVENT_ID = "offset-order-1";
+
+    /** The id the fake claim returns. The processor must hand this same value to SMTP. */
+    private static final String MESSAGE_ID = "<11111111-1111-4111-8111-111111111111@companyname.com>";
 
     private SendStatusRepository statuses;
     private AttachmentStore attachments;
@@ -95,7 +99,7 @@ class EmailEventProcessorTest {
                 properties,
                 mock(EventSignals.class),
                 ObservationRegistry.NOOP);
-        when(statuses.claim(anyString(), anyString(), any())).thenReturn(Claim.FRESH);
+        when(statuses.claim(anyString(), anyString(), any())).thenReturn(new Claimed(Claim.FRESH, MESSAGE_ID));
         when(attachments.fetch(any(), any())).thenReturn(java.util.List.of());
     }
 
@@ -125,7 +129,7 @@ class EmailEventProcessorTest {
     void temporaryFailurePublishesRetryThenAcknowledges() {
         doThrow(new IllegalStateException("connection timed out for a@example.com"))
                 .when(sender)
-                .send(any(), anyString(), any());
+                .send(any(), anyString(), any(), any());
 
         processor.process(EVENT_ID, validEvent(), acknowledgment);
 
@@ -146,7 +150,7 @@ class EmailEventProcessorTest {
     void retryPublishFailureDoesNotAcknowledge() {
         doThrow(new IllegalStateException("connection timed out"))
                 .when(sender)
-                .send(any(), anyString(), any());
+                .send(any(), anyString(), any(), any());
         doThrow(new TimeoutException("broker"))
                 .when(publisher)
                 .publishRetry(any(), any(), any(), anyInt(), any(), any());
@@ -188,7 +192,7 @@ class EmailEventProcessorTest {
         order.verify(publisher).publishDeadLetter(eq(EVENT_ID), eq("{}"), eq(0), eq("email.events.normal"), any());
         order.verify(statuses).markFailed(eq(EVENT_ID), anyString());
         order.verify(acknowledgment).acknowledge();
-        verify(sender, never()).send(any(), anyString(), any());
+        verify(sender, never()).send(any(), anyString(), any(), any());
     }
 
     /**
@@ -218,11 +222,11 @@ class EmailEventProcessorTest {
      */
     @Test
     void terminalStatusSkipsSendAndAcknowledges() {
-        when(statuses.claim(anyString(), anyString(), any())).thenReturn(Claim.TERMINAL);
+        when(statuses.claim(anyString(), anyString(), any())).thenReturn(new Claimed(Claim.TERMINAL, null));
 
         processor.process(EVENT_ID, validEvent(), acknowledgment);
 
-        verify(sender, never()).send(any(), anyString(), any());
+        verify(sender, never()).send(any(), anyString(), any(), any());
         verify(attachments, never()).fetch(any(), any());
         verify(templates, never()).render(any(), any(), anyInt(), any());
         verify(statuses, never()).markSent(anyString());
@@ -242,7 +246,7 @@ class EmailEventProcessorTest {
         InOrder order = inOrder(statuses, attachments, sender);
         order.verify(statuses).claim(anyString(), anyString(), any());
         order.verify(attachments).fetch(any(), eq("order-service"));
-        order.verify(sender).send(any(), anyString(), any());
+        order.verify(sender).send(any(), anyString(), any(), eq(MESSAGE_ID));
     }
 
     /**
@@ -261,7 +265,7 @@ class EmailEventProcessorTest {
         verify(publisher).publishRetry(
                 eq(EVENT_ID), anyString(), eq("email.retry.30s"), eq(1), eq("email.events.normal"), any());
         verify(acknowledgment).acknowledge();
-        verify(sender, never()).send(any(), anyString(), any());
+        verify(sender, never()).send(any(), anyString(), any(), any());
         verify(statuses, never()).markFailed(anyString(), any());
         verify(statuses, never()).markSent(anyString());
     }
@@ -283,7 +287,7 @@ class EmailEventProcessorTest {
         order.verify(publisher).publishDeadLetter(eq(EVENT_ID), anyString(), eq(0), eq("email.events.normal"), any());
         order.verify(statuses).markFailed(eq(EVENT_ID), contains("per file"));
         order.verify(acknowledgment).acknowledge();
-        verify(sender, never()).send(any(), anyString(), any());
+        verify(sender, never()).send(any(), anyString(), any(), any());
     }
 
     /**
@@ -299,7 +303,7 @@ class EmailEventProcessorTest {
         processor.process(EVENT_ID, templateEvent(), acknowledgment);
 
         verify(attachments, never()).fetch(any(), any());
-        verify(sender, never()).send(any(), anyString(), any());
+        verify(sender, never()).send(any(), anyString(), any(), any());
         verify(statuses).markFailed(eq(EVENT_ID), contains("name"));
         verify(acknowledgment).acknowledge();
     }
@@ -319,7 +323,7 @@ class EmailEventProcessorTest {
         order.verify(statuses).claim(anyString(), anyString(), any());
         order.verify(templates).render(eq("order-service"), eq("order-shipped"), eq(1), any());
         order.verify(attachments).fetch(any(), eq("order-service"));
-        order.verify(sender).send(any(), eq("<p>Hi</p>"), any());
+        order.verify(sender).send(any(), eq("<p>Hi</p>"), any(), eq(MESSAGE_ID));
     }
 
     /**
@@ -371,7 +375,7 @@ class EmailEventProcessorTest {
         verify(statuses, never()).markSent(any());
         verify(statuses, never()).markFailed(any(), any());
         verify(sender, never()).ensureCapacity(any());
-        verify(sender, never()).send(any(), any(), any());
+        verify(sender, never()).send(any(), any(), any(), any());
         verify(signals).deferred("email.retry.30s");
         verify(signals, never()).failed(any(), any());
         verify(signals, never()).retried(any(), anyInt(), any(), any());

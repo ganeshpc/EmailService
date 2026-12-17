@@ -55,10 +55,12 @@ public class EventSignals {
      *
      * @param sourceService publisher, used only as a bounded metric tag
      * @param priority {@code high} or {@code normal}, a bounded metric tag
+     * @param messageId the Message-ID header stored for this event. It is not an
+     *     address and not a body, so it is safe to log with the event.
      */
-    public void sent(String sourceService, String priority) {
+    public void sent(String sourceService, String priority, String messageId) {
         metrics.sent(sourceService, priority);
-        log.atInfo().setMessage("sent").log();
+        log.atInfo().setMessage("sent").addKeyValue("messageId", messageId).log();
     }
 
     /**

@@ -77,7 +77,9 @@ class AttachmentTypeIntegrityTest {
                 Files.write(path, entry.getValue());
                 attachments.add(new StoredAttachment(path.toFile(), entry.getKey(), types.get(entry.getKey())));
             }
-            new SmtpEmailSender(mailer, new EmailServiceProperties()).send(content(), "<p>Hi</p>", attachments);
+            new SmtpEmailSender(mailer, new EmailServiceProperties()).send(
+                    content(), "<p>Hi</p>", attachments,
+                    "<00000000-0000-4000-8000-000000000002@companyname.com>");
 
             assertThat(smtp.messages()).hasSize(1);
             MimeMessage message = parse(smtp.messages().get(0));

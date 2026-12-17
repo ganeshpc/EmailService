@@ -25,6 +25,7 @@ import io.micrometer.observation.ObservationRegistry;
 import io.github.resilience4j.bulkhead.BulkheadFullException;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import com.company.emailservice.status.Claim;
+import com.company.emailservice.status.Claimed;
 import com.company.emailservice.status.SendStatusRepository;
 import java.util.List;
 import java.util.Optional;
@@ -49,12 +50,14 @@ import org.springframework.stereotype.Component;
  * The method throws, the error handler backs off, and Kafka delivers the record
  * again. Dead-lettering an event we could not durably record would lose it.
  *
- * <p>A PENDING row is continued, not skipped. The design text says "skip if already
- * seen", which would also skip a crash halfway through. SENT and FAILED are skipped.
- * PENDING is tried again. A crash between SMTP acceptance and the status update can
- * send the email twice. A crash between a retry publish and the offset commit can
- * put a second copy on the retry topic. Both are the at-least-once gap.
- * See docs/concepts.md, "At-least-once delivery".
+ * <p>A PENDING row is continued, not skipped. SENT and FAILED are skipped.
+ * PENDING is tried again. A crash between SMTP acceptance and the status update,
+ * or a drop after DATA and before the 250 reply, can send the email twice.
+ * The Message-ID stored on the row at claim time goes out on every attempt, so a
+ * mailbox that deduplicates on that header hides the second copy. A server that
+ * ignores or rewrites the header does not. A crash between a retry publish and
+ * the offset commit can put a second copy on the retry topic. Both are the
+ * at-least-once gap. See docs/concepts.md, "At-least-once delivery".
  *
  * <p>Template mode is rendered after the claim and before attachments (design
  * step 3). A duplicate whose row is already SENT or FAILED returns before that
@@ -225,8 +228,8 @@ public class EmailEventProcessor {
             }
         }
 
-        Claim claim = statuses.claim(incoming.storageId(), incoming.sourceService(), incoming.correlationId());
-        if (claim == Claim.TERMINAL) {
+        Claimed claimed = statuses.claim(incoming.storageId(), incoming.sourceService(), incoming.correlationId());
+        if (claimed.outcome() == Claim.TERMINAL) {
             if (reserved) {
                 fairness.release();
             }
@@ -269,10 +272,12 @@ public class EmailEventProcessor {
             EmailContent current = content;
             files = Observation.createNotStarted("email.s3", observations)
                     .observe(() -> attachments.fetch(current.attachments(), current.sourceService()));
-            sender.send(content, safeHtml, files);
+            // The id was fixed when the row was claimed. A retry of this PENDING
+            // row passes the same value, so the header does not change per attempt.
+            sender.send(content, safeHtml, files, claimed.messageId());
             // The SMTP call was accepted. Keep the share count even if the status
-            // update below throws; a redelivery may send again, which is the
-            // existing at-least-once gap.
+            // update below throws; a redelivery may send again, with this same
+            // Message-ID. That is the at-least-once gap.
             fairness.keep();
         } catch (CallNotPermittedException ex) {
             fairness.release();
@@ -291,7 +296,7 @@ public class EmailEventProcessor {
             attachments.delete(files);
         }
         statuses.markSent(content.eventId());
-        signals.sent(content.sourceService(), content.priority());
+        signals.sent(content.sourceService(), content.priority(), claimed.messageId());
         acknowledgment.acknowledge();
     }
 
@@ -308,8 +313,8 @@ public class EmailEventProcessor {
             Headers headers,
             Acknowledgment acknowledgment,
             IncomingEmail incoming) {
-        Claim claim = statuses.claim(incoming.storageId(), incoming.sourceService(), incoming.correlationId());
-        if (claim == Claim.TERMINAL) {
+        Claimed claim = statuses.claim(incoming.storageId(), incoming.sourceService(), incoming.correlationId());
+        if (claim.outcome() == Claim.TERMINAL) {
             acknowledgment.acknowledge();
             return;
         }

@@ -33,6 +33,8 @@ public final class ScriptedSmtpServer implements AutoCloseable {
         return thread;
     });
     private final List<String> messages = new CopyOnWriteArrayList<>();
+    /** Every DATA body, including ones answered with 4xx or 5xx. */
+    private final List<String> dataPayloads = new CopyOnWriteArrayList<>();
     private final ConcurrentLinkedQueue<String> dataReplies = new ConcurrentLinkedQueue<>();
     private final AtomicInteger dropsRemaining = new AtomicInteger();
     private final AtomicInteger inFlight = new AtomicInteger();
@@ -83,6 +85,7 @@ public final class ScriptedSmtpServer implements AutoCloseable {
         holdMillis = 0;
         maxInFlight.set(0);
         messages.clear();
+        dataPayloads.clear();
     }
 
     /**
@@ -164,6 +167,17 @@ public final class ScriptedSmtpServer implements AutoCloseable {
     /** @return raw messages accepted with a 250 reply, in arrival order */
     public List<String> messages() {
         return List.copyOf(messages);
+    }
+
+    /**
+     * Every DATA body this server read to completion, including a body it then
+     * rejected. A 451 after a full DATA still leaves the payload here, so a test
+     * can compare the failed attempt with the retry.
+     *
+     * @return raw message text, in arrival order
+     */
+    public List<String> dataPayloads() {
+        return List.copyOf(dataPayloads);
     }
 
     /**
@@ -268,6 +282,9 @@ public final class ScriptedSmtpServer implements AutoCloseable {
     }
 
     private void finishData(BufferedWriter out, String body) throws IOException {
+        // Record the body before the reply. A 451 still means the client sent
+        // the whole message, which is the ambiguous-failure case.
+        dataPayloads.add(body);
         String sticky = stickyDataReply;
         String reply = sticky != null ? sticky : dataReplies.poll();
         if (reply == null) {

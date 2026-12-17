@@ -40,13 +40,13 @@ Each event is one Kafka message. The key is the event id, so a retry of the same
 The Kafka listener handles each event in this order:
 
 1. **Validate:** address format, size caps, sanitized HTML, attachment references.
-2. **Dedupe:** check the event id in the status table; skip if already seen. Write a pending row.
+2. **Dedupe:** insert a pending row keyed by the event id. The insert also stores a Message-ID this service generated (`<uuid@domain>`). A row that is already sent or failed is skipped. A row that is still pending is continued, and the stored Message-ID is reused. Publishers do not supply the id.
 3. **Render:** in template mode, load the template (cache first, then database), check all required variables are present, and render with Handlebars.java. In full content mode, skip this step.
-4. **Fetch attachments:** download from object storage as streams, checking the 10 MB per file and 20 MB per email caps.
-5. **Send:** take a permit from the rate limiter, pass through the circuit breaker, and send over SMTP using pooled connections.
+4. **Fetch attachments:** download from object storage as streams, checking the 10 MB per file and 17 MB per email caps.
+5. **Send:** take a permit from the rate limiter, pass through the circuit breaker, and send over SMTP using pooled connections. The message carries the Message-ID stored on the row.
 6. **Record:** mark the status row as sent only after the mail server accepts the email, then commit the Kafka offset.
 
-Marking sent only after acceptance is what makes retries safe: a retried event never produces a second email.
+Delivery is at-least-once. The mail server and the database cannot commit together. If the process dies after the server accepts the message and before the row is marked sent, or the SMTP connection drops after DATA and before the 250 reply, the retry sends again. Every attempt of one event carries the same Message-ID, so a mailbox that deduplicates on that header (Gmail often does) hides the second copy. A server that ignores or rewrites Message-ID does not get that benefit. Nothing else changes. Rows expire after about 30 days, so a publisher that reuses an event id after that gets a new row and a new random Message-ID.
 
 ## Templates
 
@@ -83,7 +83,7 @@ Attachments go through object storage, not Kafka. Kafka messages should stay sma
 
 **Guards**
 
-- Check each file against the 10 MB per file cap and the total against the 20 MB per email cap (mail servers often reject anything over about 25 MB).
+- Check each file against the 10 MB per file cap and the total against the 17 MB per email cap. The company mail server rejects a message over 25 MB as transmitted. Base64 and line breaks inflate attachments by about 37 percent, so 17 MB of raw attachment bytes (17825792) stays under that limit. A larger raw total would go over it on the wire.
 - Stream the download so several large emails at once do not exhaust memory.
 - An S3 lifecycle rule deletes files after 30 days, matching retention.
 - For files larger than the cap, publishers send a download link instead.
@@ -134,7 +134,7 @@ The limits sit in the send step, right before the call to the mail server.
 - **Per-service fairness:** track sends per publishing service per minute. A service over its share is slowed, not dropped, for example by moving heavy senders to separate topics or partitions.
 - **Priority:** two main topics, high and normal. High is for time-sensitive mail such as OTPs and password resets. It has its own consumers and first claim on the shared 50 per second limit, so it never waits behind bulk mail. Kafka reads each partition strictly in order, so the priorities cannot share one topic. Publishers write to the topic for their priority. The contract's priority field records which topic the event was written to.
 
-**Mail server limits (confirmed):** 50 emails per second, no daily cap. At full speed that is about 4.3 million emails a day, so average load must stay well under 50 per second and spikes queue in Kafka. The limiter is set to 50 per second across all instances. The mail server allows 20 concurrent connections in total, which sets the SMTP pool size.
+**Mail server limits (confirmed):** 50 emails per second, no daily cap, and 25 MB per message as transmitted. At full speed that is about 4.3 million emails a day, so average load must stay well under 50 per second and spikes queue in Kafka. The limiter is set to 50 per second across all instances. The mail server allows 20 concurrent connections in total, which sets the SMTP pool size. The 25 MB limit is why the raw attachment cap is 17 MB: base64 and line breaks add about 37 percent.
 
 ## Status tracking and polling
 
@@ -147,7 +147,7 @@ Publishers poll the service for results; there are no callbacks and no status to
 
 **Notes**
 
-- Sent means the mail server accepted the email, not that it reached the inbox. Bounce information arrives later from the mail server, if it provides any.
+- Sent means the mail server accepted the email, not that it reached the inbox. A bounce is not a dead letter. It arrives later, at the return-path mailbox, after acceptance. Bounce handling is a future feature: a later version could match the bounce to the stored Message-ID and set a bounced status.
 - Rate limit both endpoints, and tell publishers to poll with backoff.
 - The status table doubles as the audit trail of what was sent.
 
@@ -167,7 +167,7 @@ Publishers poll the service for results; there are no callbacks and no status to
 | Table | Contents |
 | --- | --- |
 | templates | Template id, version, owning service, subject, HTML body, optional text body, required variables. Immutable once written. |
-| send status | Event id, source service, correlation id, status (pending, sent, failed), timestamp, failure reason. Indexed by event id and by service plus time. Rows expire after about 30 days. |
+| send status | Event id, source service, correlation id, status (pending, sent, failed), message id, timestamp, failure reason. The message id is the RFC 5322 Message-ID (`<uuid@domain>`), stored at claim time and reused on every retry. It is null on rows from before that column existed. Indexed by event id and by service plus time. Rows expire after about 30 days. |
 
 Kafka is already operated at the company, which is the main reason to use it here. RabbitMQ or SQS would also work; Kafka adds partition-based scaling and replay of retained events.
 
@@ -178,6 +178,8 @@ Kafka is already operated at the company, which is the main reason to use it her
 - **Liveness:** the pool checks a connection is alive before use and replaces dead ones, because the mail server closes idle connections.
 - **Timeouts:** connect and read timeouts are always set, so a hung server cannot freeze consumer threads.
 - **No batching:** each email is sent on its own with its own result, so retries and status stay per message.
+- **From address:** there is no allow-list. Publishers may set any from address. A mail server that rejects one does so as a normal permanent SMTP failure.
+- **Message-ID:** this service generates `<uuid@domain>` and stores it on the status row before the first send. Simple Java Mail is told to keep that value (`fixingMessageId`). A retry of the same row sends the same header.
 - **Rate:** 50 emails per second in total across all instances.
 
 ## REST API
@@ -199,7 +201,7 @@ Both status endpoints are rate limited. Publishers are told to poll with backoff
 - **Hosting:** the service runs on AWS and reads S3 through its IAM role, with no stored keys.
 - **API access:** all API traffic goes through a gateway that validates the caller's token. The service sits in a private subnet reachable only from the gateway, via security groups or a private link.
 - **Authorization:** the gateway only proves who the caller is. The service reads the caller's service name from the validated token claims and enforces ownership, as in the table above. Spring Security validates the token a second time.
-- **Kafka access:** events do not pass through the gateway. Kafka is believed to be Amazon MSK, reached over the private network with security group rules. Authentication is either IAM through the service's AWS role (preferred, no stored passwords) or a username and password from Secrets Manager. The platform team confirms which is enabled and who creates the topics. Each publisher may write only to the input topics.
+- **Kafka access:** events do not pass through the gateway. Kafka is Amazon MSK, reached over the private network with security group rules. Authentication is IAM through the task role. No Kafka password is stored. Who creates the topics and grants publisher write permission, including write on the high priority topic, is still open. Each publisher may write only to the input topics. Publishers are assumed to be able to reach Kafka and S3 directly. This service does not proxy those calls.
 - **Content safety:** sanitize HTML for every publisher in full content mode with the OWASP Java HTML Sanitizer (it strips scripts and event handlers and keeps normal formatting), validate input, cap sizes, and HTML-escape template values by default.
 - **Privacy:** never log email bodies or full recipient lists.
 
@@ -261,7 +263,7 @@ Build in thin slices, each working end to end before the next.
 | SMTP connections | 20 in total, split equally across instances |
 | Instances | Fixed at 3 or 4, no autoscaling |
 | Email body | At most 500 KB, measured in bytes |
-| Attachment | At most 10 MB per file and 20 MB per email |
+| Attachment | At most 10 MB per file and 17 MB per email (17825792 bytes). The mail server rejects a message over 25 MB as transmitted |
 | Recipients | At most 50 per email, counting to, cc and bcc together |
 | Retention | 30 days for events, status rows and traces |
 | Retry delays | 30 seconds, 5 minutes, 1 hour, with jitter |
@@ -330,7 +332,7 @@ The service loads this schema from [`src/main/resources/schemas/email-event.sche
 **Rules the schema cannot express, enforced in code**
 
 - The total of to, cc and bcc is at most 50.
-- bodyHtml is at most 500 KB in bytes, and the total attachment size is at most 20 MB. The sizeBytes value is checked against the real file size.
+- bodyHtml is at most 500 KB in bytes, and the total attachment size is at most 17 MB (17825792 bytes). The sizeBytes value is checked against the real file size. The 17 MB cap keeps the base64 expansion under the mail server's 25 MB limit.
 - A missing priority means normal. Only publishers granted write permission on the high topic can publish there, so Kafka access control keeps publishers from exceeding their allowed level.
 - The Kafka message key is the eventId. Trace context travels in Kafka headers, not in the body.
 - Template mode needs every variable the template declares, or the event fails permanently.
@@ -375,8 +377,10 @@ The code must be readable by someone new to this project and, possibly, new to K
 
 ## Open items and next steps
 
-- [ ] Confirm Kafka is Amazon MSK (believed so), whether authentication is IAM or Secrets Manager credentials, and who creates the topics and grants publisher write permission, including permission to write to the high priority topic.
+- [x] MSK authentication is IAM through the task role. No Kafka password is stored.
+- [ ] Who creates the topics and grants publisher write permission, including permission to write to the high priority topic, is still open. Publishers are assumed to be able to reach Kafka and S3 directly.
 - [ ] Confirm with the platform team the Amazon API Gateway authorizer type (JWT or Lambda), which token claim carries the calling service name, and the private link to the internal load balancer.
-- [ ] Ask whoever runs the mail server whether it enforces allowed from addresses. A rejection would show up as a permanent failure.
+- [x] From addresses are not restricted. Publishers may set any from address. The service does not keep an allow-list.
 - [ ] Replace the placeholder domain in notification@companyname.com with the real company domain.
 - [ ] Share the event JSON schema with publishing teams.
+- [ ] Bounce handling. A bounce is not a dead letter. It arrives later at the return-path mailbox, after the mail server has already accepted the message. A future version could match the bounce to the stored Message-ID and set a BOUNCED status.

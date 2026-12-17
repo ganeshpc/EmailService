@@ -27,6 +27,8 @@ public interface OutboundMail {
      * @param sanitizedHtml HTML with scripts and event handlers removed
      * @param attachments temp files from the claim-check download; empty when there are none.
      *     The caller deletes them after this method returns, including when it throws.
+     * @param messageId the Message-ID stored on the status row at claim time.
+     *     The same value is sent on every attempt. This method does not mint a new one.
      */
-    void send(EmailContent content, String sanitizedHtml, List<StoredAttachment> attachments);
+    void send(EmailContent content, String sanitizedHtml, List<StoredAttachment> attachments, String messageId);
 }

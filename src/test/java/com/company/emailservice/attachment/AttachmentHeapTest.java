@@ -103,7 +103,8 @@ class AttachmentHeapTest {
                 pool.submit(() -> {
                     start.await();
                     sender.send(content("heap-" + id), "<p>x</p>", List.of(
-                            new StoredAttachment(files[id].toFile(), "file-" + id + ".bin", "application/octet-stream")));
+                            new StoredAttachment(files[id].toFile(), "file-" + id + ".bin", "application/octet-stream")),
+                            "<00000000-0000-4000-8000-000000000003@companyname.com>");
                     return null;
                 });
             }

@@ -40,6 +40,7 @@ class ProductionEnvironmentBindingTest {
         expected.put("email-service.smtp.username", "EMAILSERVICE_SMTP_USERNAME");
         expected.put("email-service.smtp.password", "EMAILSERVICE_SMTP_PASSWORD");
         expected.put("email-service.smtp.from-address", "EMAILSERVICE_SMTP_FROMADDRESS");
+        expected.put("email-service.smtp.message-id-domain", "EMAILSERVICE_SMTP_MESSAGEIDDOMAIN");
         expected.put("email-service.capacity.instances", "EMAILSERVICE_CAPACITY_INSTANCES");
         expected.put("email-service.topics.normal", "EMAILSERVICE_TOPICS_NORMAL");
         expected.put("email-service.topics.high", "EMAILSERVICE_TOPICS_HIGH");

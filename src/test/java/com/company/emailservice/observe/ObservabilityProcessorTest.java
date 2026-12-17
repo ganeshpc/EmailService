@@ -25,6 +25,7 @@ import com.company.emailservice.config.FairnessSettings;
 import com.company.emailservice.send.OutboundMail;
 import com.company.emailservice.send.ServiceFairness;
 import com.company.emailservice.status.Claim;
+import com.company.emailservice.status.Claimed;
 import com.company.emailservice.status.SendStatusRepository;
 import com.company.emailservice.template.RenderedEmail;
 import com.company.emailservice.template.TemplateRenderer;
@@ -80,7 +81,8 @@ class ObservabilityProcessorTest {
         sender = mock(OutboundMail.class);
         statuses = mock(SendStatusRepository.class);
         templates = mock(TemplateRenderer.class);
-        when(statuses.claim(any(), any(), any())).thenReturn(Claim.FRESH);
+        when(statuses.claim(any(), any(), any()))
+                .thenReturn(new Claimed(Claim.FRESH, "<11111111-1111-4111-8111-111111111111@companyname.com>"));
         when(templates.render(any(), any(), any(int.class), any()))
                 .thenReturn(new RenderedEmail("Hello", "<p>" + RENDERED + "</p>", null));
         EmailServiceProperties properties = new EmailServiceProperties();
@@ -136,7 +138,7 @@ class ObservabilityProcessorTest {
      */
     @Test
     void mdcIsClearedWhenSendingThrows() {
-        doThrow(new IllegalStateException("connection timed out")).when(sender).send(any(), any(), any());
+        doThrow(new IllegalStateException("connection timed out")).when(sender).send(any(), any(), any(), any());
 
         processor.process("mdc-2", template("mdc-2", "order-service", DATA), mock(Acknowledgment.class));
 
@@ -153,7 +155,7 @@ class ObservabilityProcessorTest {
         processor.process("priv-send", full("priv-send", BODY), mock(Acknowledgment.class));
         processor.process("priv-bad", "{\"eventId\":\"priv-bad\"}", mock(Acknowledgment.class));
         doThrow(new IllegalStateException("550 user " + ADDRESS + " rejected"))
-                .when(sender).send(any(), any(), any());
+                .when(sender).send(any(), any(), any(), any());
         processor.process("priv-smtp", full("priv-smtp", BODY), mock(Acknowledgment.class));
         processor.process("priv-tpl", template("priv-tpl", "order-service", DATA), mock(Acknowledgment.class));
 
@@ -172,7 +174,7 @@ class ObservabilityProcessorTest {
     @Test
     void metersCountSendsFailuresAndDeadLetters() {
         processor.process("ok", full("ok", BODY), mock(Acknowledgment.class));
-        doThrow(new IllegalStateException("connection timed out")).when(sender).send(any(), any(), any());
+        doThrow(new IllegalStateException("connection timed out")).when(sender).send(any(), any(), any(), any());
         processor.process("temp", full("temp", BODY), mock(Acknowledgment.class));
         processor.process("perm", "{\"no\":\"event\"}", mock(Acknowledgment.class));
 

@@ -116,10 +116,13 @@ email-service:
     # 500 KB, counted in bytes. 500 * 1024, not 500,000.
     max-body-bytes: 512000
     max-recipients: 50
-    # 10 MB per file (also the schema maximum) and 20 MB per email.
+    # 10 MB per file (also the schema maximum) and 17 MB per email.
+    # The mail server rejects a message over 25 MB as transmitted. Base64 and
+    # line breaks inflate attachments by about 37 percent, so 17825792 raw bytes
+    # stay under that limit. A larger raw total would go over it on the wire.
     # Declared sizeBytes is checked here. The real object size is checked again at download.
     max-attachment-bytes: 10485760
-    max-attachments-total-bytes: 20971520
+    max-attachments-total-bytes: 17825792
   attachments:
     # Only this bucket may be named in an event. Another bucket is a permanent failure.
     # Each publisher uploads under its own prefix: <sourceService>/.
@@ -156,6 +159,10 @@ email-service:
     # Plain SMTP. Mailpit and GreenMail do not speak TLS. Set SMTP_TLS or SMTPS for a real server.
     transport: SMTP
     from-address: notification@companyname.com
+    # Blank uses the domain of from-address. The service writes Message-ID as
+    # <uuid@this-domain>, stores it on the status row at claim time, and reuses
+    # it on every retry. A value that is not a hostname fails startup.
+    message-id-domain: ""
     connect-timeout: 5s
     read-timeout: 10s
     pool-claim-timeout: 10s

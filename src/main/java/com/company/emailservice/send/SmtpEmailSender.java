@@ -45,16 +45,28 @@ public class SmtpEmailSender {
      * allow-list. A mail server that rejects the from address does so as a normal
      * permanent SMTP failure, which the classifier already handles.
      *
+     * <p>{@code fixingMessageId} is what stops the library from minting its own
+     * Message-ID when the message is saved. The pooled mailer (the batch module)
+     * builds the MIME message on the session it borrowed and then calls
+     * {@code saveChanges}. That path still honours the fixed id: the bytes on
+     * the wire are the value stored on the row, not a new one.
+     *
      * @param content validated full-content event
      * @param sanitizedHtml HTML body with scripts and event handlers removed
      * @param attachments temp files already checked against the size caps; may be empty
+     * @param messageId Message-ID from the status row, angle brackets included
      */
-    public void send(EmailContent content, String sanitizedHtml, List<StoredAttachment> attachments) {
+    public void send(
+            EmailContent content, String sanitizedHtml, List<StoredAttachment> attachments, String messageId) {
+        if (messageId == null || messageId.isBlank()) {
+            throw new IllegalArgumentException("a stored message id is required");
+        }
         String from = content.from() == null || content.from().isBlank()
                 ? properties.smtp.fromAddress
                 : content.from();
 
         var email = EmailBuilder.startingBlank()
+                .fixingMessageId(messageId)
                 .from(from)
                 .withSubject(content.subject())
                 .withHTMLText(sanitizedHtml)

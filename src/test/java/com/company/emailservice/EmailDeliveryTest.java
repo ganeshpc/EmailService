@@ -9,6 +9,8 @@ import com.icegreen.greenmail.util.GreenMail;
 import com.icegreen.greenmail.util.ServerSetup;
 import jakarta.mail.internet.MimeMessage;
 import java.time.Duration;
+import com.company.emailservice.event.EmailEventParser;
+import com.company.emailservice.event.IncomingEmail;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -98,6 +100,9 @@ class EmailDeliveryTest {
     @Autowired
     private ObjectMapper objectMapper;
 
+    @Autowired
+    private EmailEventParser parser;
+
     /**
      * Drops mail from the previous scenario so a count of "exactly one" is about
      * this test only. purge keeps the SMTP port; reset() would restart the server
@@ -136,6 +141,65 @@ class EmailDeliveryTest {
         assertThat(messages).hasSize(1);
         assertThat(messages[0].getSubject()).isEqualTo("Subject " + eventId);
         assertThat(messages[0].getFrom()[0].toString()).contains("notification@companyname.com");
+    }
+
+    /**
+     * Scenario: one full-content event is delivered through the pooled mailer.
+     * Expected: the Message-ID header GreenMail received is exactly the value
+     * stored on the row, and it has the {@code <uuid@domain>} shape. This is the
+     * check that Simple Java Mail's {@code fixingMessageId} survives the batch
+     * pool, measured on the received message rather than assumed from the API.
+     */
+    @Test
+    void receivedMessageIdEqualsTheStoredValue() throws Exception {
+        String eventId = "message-id-1";
+        publish(eventId, EmailEventFixtures.fullContent(objectMapper, eventId, "<p>Hello</p>"));
+        awaitCommitted();
+
+        assertThat(statusOf(eventId)).isEqualTo("SENT");
+        String stored = messageIdOf(eventId);
+        MimeMessage[] messages = GREEN_MAIL.getReceivedMessages();
+        assertThat(messages).hasSize(1);
+        assertThat(messages[0].getHeader("Message-ID")).containsExactly(stored);
+        assertThat(stored).matches(
+                "<[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}@companyname\\.com>");
+    }
+
+    /**
+     * Scenario: declared attachment sizes add up to 17 MB, and to one byte more.
+     * Expected: 17 MB passes the cap check. One extra byte is a permanent failure,
+     * the row is FAILED, and GreenMail receives nothing. The per-file cap is still
+     * 10 MB, so the total is split across two files.
+     */
+    @Test
+    void attachmentsOneByteOverSeventeenMegabytesFailPermanently() throws Exception {
+        long exact = 17L * 1024 * 1024;
+        IncomingEmail withinCap = parser.parse("cap-exact-check", attachmentEvent("cap-exact-check", exact));
+        assertThat(withinCap.sendable()).isTrue();
+
+        String eventId = "cap-over-17mb";
+        publish(eventId, attachmentEvent(eventId, exact + 1));
+        awaitCommitted();
+
+        assertThat(statusOf(eventId)).isEqualTo("FAILED");
+        assertThat(reasonOf(eventId)).contains("17825793").contains("17825792");
+        assertThat(GREEN_MAIL.getReceivedMessages()).isEmpty();
+    }
+
+    /**
+     * Two attachment references whose declared sizes sum to {@code total}. Each
+     * file stays at or under the 10 MB schema maximum.
+     */
+    private static String attachmentEvent(String eventId, long total) {
+        long first = 10_485_760L;
+        long second = total - first;
+        return """
+                {"eventId":"%s","sourceService":"order-service","schemaVersion":1,\
+                "to":["ganesh@example.com"],"subject":"Subject %s","bodyHtml":"<p>Hi</p>",\
+                "attachments":[\
+                {"bucket":"email-attachments","key":"order-service/a.bin","fileName":"a.bin","sizeBytes":%d},\
+                {"bucket":"email-attachments","key":"order-service/b.bin","fileName":"b.bin","sizeBytes":%d}]}\
+                """.formatted(eventId, eventId, first, second);
     }
 
     /**
@@ -294,6 +358,15 @@ class EmailDeliveryTest {
                 (rs, row) -> rs.getString(1),
                 eventId);
         return reasons.isEmpty() ? null : reasons.get(0);
+    }
+
+    /** The stored Message-ID, or null when the row or the column has none. */
+    private String messageIdOf(String eventId) {
+        List<String> ids = jdbc.query(
+                "SELECT message_id FROM send_status WHERE event_id = ?",
+                (rs, row) -> rs.getString(1),
+                eventId);
+        return ids.isEmpty() ? null : ids.get(0);
     }
 
 }

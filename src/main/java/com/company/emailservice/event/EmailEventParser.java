@@ -185,7 +185,7 @@ public class EmailEventParser {
         long attachmentBytes = attachmentBytes(node);
         if (attachmentBytes > properties.limits.maxAttachmentsTotalBytes) {
             return "attachments total " + attachmentBytes + " bytes, the maximum is "
-                    + properties.limits.maxAttachmentsTotalBytes + " (20 MB)";
+                    + properties.limits.maxAttachmentsTotalBytes + " (" + properties.limits.maxAttachmentsTotalBytes / (1024 * 1024) + " MB)";
         }
 
         // Priority has to match the topic. A missing priority means normal, so it

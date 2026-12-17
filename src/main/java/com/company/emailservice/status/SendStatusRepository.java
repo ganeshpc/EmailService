@@ -25,8 +25,12 @@ import org.springframework.stereotype.Repository;
  *
  * <p>This is still at-least-once, not exactly-once. The mail server and the database
  * cannot commit together. If the process dies after SMTP has accepted the message
- * and before {@link #markSent} runs, the row stays PENDING. The next delivery takes
- * {@link Claim#RESUME} and sends again. A recorded SENT or FAILED is never sent again.
+ * and before {@link #markSent} runs, or the connection drops after DATA and before
+ * the 250 reply, the row stays PENDING. The next delivery takes {@link Claim#RESUME}
+ * and sends again. That second copy carries the Message-ID stored on the row at
+ * claim time, so a mailbox that deduplicates on the header can hide it. A recorded
+ * SENT or FAILED is never sent again. A row that has expired (about 30 days) is
+ * gone, so a publisher reusing the event id gets a new row and a new random id.
  *
  * <p>The polling API reads through {@link #findVisible} and {@link #list}. Both
  * are scoped to one source service. The list query filters {@code source_service}
@@ -40,12 +44,15 @@ public class SendStatusRepository {
     private static final Logger log = LoggerFactory.getLogger(SendStatusRepository.class);
 
     private final JdbcTemplate jdbc;
+    private final MessageIds messageIds;
 
     /**
      * @param jdbc Spring's JDBC helper, pointed at the service database
+     * @param messageIds mints {@code <uuid@domain>} for a new or legacy row
      */
-    public SendStatusRepository(JdbcTemplate jdbc) {
+    public SendStatusRepository(JdbcTemplate jdbc, MessageIds messageIds) {
         this.jdbc = jdbc;
+        this.messageIds = messageIds;
     }
 
     /**
@@ -58,28 +65,83 @@ public class SendStatusRepository {
      * need a lock held for the whole send, which would pin a database connection
      * during network I/O.
      *
+     * <p>The Message-ID is written by this insert, not by a later update, so the
+     * normal path is still one statement. The id is generated before the insert.
+     * Only the attempt whose insert wins uses the id it just generated. A loser
+     * of the conflict reads the winner's stored id and does not send its own.
+     *
+     * <p>A PENDING row from before {@code message_id} existed has NULL. This
+     * method assigns one with {@code UPDATE ... WHERE message_id IS NULL} and
+     * then reads the column back. Under Postgres read committed, the second
+     * updater waits on the row lock and then matches zero rows, so both attempts
+     * read the same id. A resume that already has an id does not update it.
+     *
      * @param eventId primary key and dedupe key
      * @param sourceService publisher name; never null
      * @param correlationId publisher reference; may be null
-     * @return whether this attempt should send, skip, or continue a PENDING row
+     * @return whether this attempt should send, skip, or continue a PENDING row,
+     *     and the Message-ID to put on the email when it sends
      */
-    public Claim claim(String eventId, String sourceService, String correlationId) {
+    public Claimed claim(String eventId, String sourceService, String correlationId) {
+        String generated = messageIds.generate();
         int inserted = jdbc.update(
                 """
-                INSERT INTO send_status (event_id, source_service, correlation_id, status, created_at, updated_at)
-                VALUES (?, ?, ?, 'PENDING', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                INSERT INTO send_status
+                    (event_id, source_service, correlation_id, status, message_id, created_at, updated_at)
+                VALUES (?, ?, ?, 'PENDING', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
                 ON CONFLICT (event_id) DO NOTHING
                 """,
-                eventId, sourceService, correlationId);
+                eventId, sourceService, correlationId, generated);
         if (inserted == 1) {
-            return Claim.FRESH;
+            return new Claimed(Claim.FRESH, generated);
         }
-        String status = jdbc.queryForObject(
-                "SELECT status FROM send_status WHERE event_id = ?", String.class, eventId);
-        if ("PENDING".equals(status)) {
-            return Claim.RESUME;
+        Existing existing = jdbc.query(
+                        "SELECT status, message_id FROM send_status WHERE event_id = ?",
+                        (rs, row) -> new Existing(rs.getString("status"), rs.getString("message_id")),
+                        eventId)
+                .stream()
+                .findFirst()
+                .orElseThrow(() -> new IllegalStateException(
+                        "event " + eventId + " disappeared during claim"));
+        if (!"PENDING".equals(existing.status())) {
+            return new Claimed(Claim.TERMINAL, existing.messageId());
         }
-        return Claim.TERMINAL;
+        if (existing.messageId() != null) {
+            return new Claimed(Claim.RESUME, existing.messageId());
+        }
+        return new Claimed(Claim.RESUME, assignIfMissing(eventId));
+    }
+
+    /**
+     * Gives a legacy PENDING row one Message-ID without letting a second instance
+     * overwrite it. The read after the conditional update is what both racers use,
+     * including the one whose update matched a row.
+     *
+     * @param eventId the PENDING row whose {@code message_id} was null
+     * @return the id now stored on that row
+     */
+    private String assignIfMissing(String eventId) {
+        String generated = messageIds.generate();
+        jdbc.update(
+                """
+                UPDATE send_status
+                SET message_id = ?
+                WHERE event_id = ? AND message_id IS NULL
+                """,
+                generated, eventId);
+        // get(0) rather than stream findFirst: a SQL NULL is a null list element,
+        // and findFirst throws on that. Null here means the row vanished or the
+        // update did not stick, and this attempt must not send an id it did not store.
+        List<String> storedIds = jdbc.query(
+                "SELECT message_id FROM send_status WHERE event_id = ?",
+                (rs, row) -> rs.getString(1),
+                eventId);
+        String stored = storedIds.isEmpty() ? null : storedIds.get(0);
+        if (stored == null) {
+            throw new IllegalStateException(
+                    "event " + eventId + " is PENDING with no message id after the conditional update");
+        }
+        return stored;
     }
 
     /**
@@ -141,7 +203,7 @@ public class SendStatusRepository {
     public Optional<StatusView> findVisible(String eventId, String sourceService) {
         List<StatusView> rows = jdbc.query(
                 """
-                SELECT event_id, source_service, correlation_id, status, failure_reason, created_at, updated_at
+                SELECT event_id, source_service, correlation_id, status, failure_reason, message_id, created_at, updated_at
                 FROM send_status
                 WHERE event_id = ? AND source_service = ?
                 """,
@@ -172,7 +234,7 @@ public class SendStatusRepository {
             String sourceService, Instant from, Instant to, String status, int limit, int offset) {
         return jdbc.query(
                 """
-                SELECT event_id, source_service, correlation_id, status, failure_reason, created_at, updated_at
+                SELECT event_id, source_service, correlation_id, status, failure_reason, message_id, created_at, updated_at
                 FROM send_status
                 WHERE source_service = ?
                   AND updated_at >= ?
@@ -227,7 +289,12 @@ public class SendStatusRepository {
                 rs.getString("status"),
                 rs.getString("failure_reason"),
                 rs.getObject("created_at", OffsetDateTime.class).toInstant(),
-                rs.getObject("updated_at", OffsetDateTime.class).toInstant());
+                rs.getObject("updated_at", OffsetDateTime.class).toInstant(),
+                rs.getString("message_id"));
+    }
+
+    /** Status and Message-ID of a row that already existed at claim time. */
+    private record Existing(String status, String messageId) {
     }
 
     /** Binds an instant as UTC so the window matches the timestamps the table stores. */

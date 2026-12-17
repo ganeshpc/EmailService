@@ -54,6 +54,7 @@ public class StatusController {
      *
      * <p>Input: path {@code eventId}. The caller is the token's service name.
      * Output: the row ({@link StatusView}) when that service owns it.
+     * {@code messageId} is the stored Message-ID, or null when the row has none.
      * Errors: 401 no usable token, 404 unknown id or another service's id,
      * 429 over the poll limit.
      *
@@ -80,7 +81,8 @@ public class StatusController {
      * {@code updated_at}, which is the {@code (source_service, updated_at)} index,
      * and breaks ties on {@code event_id} so a page boundary does not skip a row.
      * Output: {@link FailurePage}. Errors: 400 for a bad window, status, page or
-     * size, 401, 429. The caller cannot ask for another service's rows; there is
+     * size, 401, 429. Each item includes {@code messageId}, null when that row
+     * has none. The caller cannot ask for another service's rows; there is
      * no service parameter.
      *
      * @param from window start, inclusive

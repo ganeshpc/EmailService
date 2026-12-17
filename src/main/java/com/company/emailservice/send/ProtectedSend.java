@@ -197,17 +197,20 @@ public class ProtectedSend implements OutboundMail {
      * method, so it cannot open the breaker.
      */
     @Override
-    public void send(EmailContent content, String sanitizedHtml, List<StoredAttachment> attachments) {
+    public void send(
+            EmailContent content, String sanitizedHtml, List<StoredAttachment> attachments, String messageId) {
         bulkhead.acquirePermission();
         long started = System.nanoTime();
         try {
             // The trace span stays "email.smtp". The observation name must not be
             // that: Micrometer would register a timer of the same name tagged only
             // "error", then ignore the histogram timer with sourceService and outcome.
+            // messageId is the value claimed with the row. It is passed through
+            // unchanged so a retry does not get a second header.
             Observation.createNotStarted(EmailMetrics.SMTP_OBSERVATION, observations)
                     .contextualName("email.smtp")
                     .observe(() -> circuitBreaker.executeRunnable(
-                            () -> smtp.send(content, sanitizedHtml, attachments)));
+                            () -> smtp.send(content, sanitizedHtml, attachments, messageId)));
             metrics.smtp(content.sourceService(), "success", content.priority(), System.nanoTime() - started);
         } catch (RuntimeException ex) {
             metrics.smtp(content.sourceService(), "failure", content.priority(), System.nanoTime() - started);

@@ -58,7 +58,8 @@ class SmtpLatencyExportTest {
                     new AlertPublisher(mock(SnsClient.class), settings, Clock.systemUTC(), Runnable::run),
                     observations,
                     prometheus);
-            send.send(content(), "<p>Hi</p>", List.of());
+            send.send(content(), "<p>Hi</p>", List.of(),
+                    "<00000000-0000-4000-8000-000000000004@companyname.com>");
 
             String scrape = prometheus.scrape();
             List<String> buckets = scrape.lines()

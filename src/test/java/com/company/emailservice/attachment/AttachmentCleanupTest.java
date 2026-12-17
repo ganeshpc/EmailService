@@ -26,6 +26,7 @@ import com.company.emailservice.send.ServiceFairness;
 import java.time.Clock;
 import io.micrometer.observation.ObservationRegistry;
 import com.company.emailservice.status.Claim;
+import com.company.emailservice.status.Claimed;
 import com.company.emailservice.status.SendStatusRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.ByteArrayInputStream;
@@ -82,10 +83,11 @@ class AttachmentCleanupTest {
         AttachmentStore store = new AttachmentStore(s3, settings, properties);
         store.prepareTempDir();
         SendStatusRepository statuses = mock(SendStatusRepository.class);
-        when(statuses.claim(any(), any(), any())).thenReturn(Claim.FRESH);
+        when(statuses.claim(any(), any(), any()))
+                .thenReturn(new Claimed(Claim.FRESH, "<11111111-1111-4111-8111-111111111111@companyname.com>"));
         OutboundMail sender = mock(OutboundMail.class);
         if (failSend) {
-            doThrow(new IllegalStateException("connection timed out")).when(sender).send(any(), any(), any());
+            doThrow(new IllegalStateException("connection timed out")).when(sender).send(any(), any(), any(), any());
         }
         EmailEventProcessor processor = new EmailEventProcessor(
                 new EmailEventParser(new ObjectMapper(), properties),

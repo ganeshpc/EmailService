@@ -141,7 +141,7 @@ class FailureClassifierTest {
     void attachmentOverTheCapIsPermanent() {
         ClassifiedFailure thrown = classifier.classify(new AttachmentTooLargeException("over the cap"));
         ClassifiedFailure parsed = classifier.classifyValidation(
-                "attachments total 30000000 bytes, the maximum is 20971520 (20 MB)");
+                "attachments total 30000000 bytes, the maximum is 17825792 (17 MB)");
 
         assertThat(thrown.bucket()).isEqualTo(FailureBucket.PERMANENT);
         assertThat(thrown.kind()).isEqualTo(FailureKind.ATTACHMENT);

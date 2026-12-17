@@ -202,7 +202,7 @@ aws secretsmanager put-secret-value \
 
 `$ECR_URL` is the output `ecr_repository_url`. `$SMTP_SECRET_ARN` is `smtp_password_secret_arn`. Set `image_tag` to that git sha before apply if the first apply has not created the service yet. If the service starts before the image or the secret exists, tasks fail and the deployment circuit breaker rolls the deployment back.
 
-5. Ask the platform team to create the six topics and to allow `service_security_group_id` on the MSK brokers. Set `enable_msk_iam_auth` and `msk_cluster_arn` only after they confirm IAM authentication. If they use a username and password instead, that secret is not in this module yet.
+5. Ask the platform team to create the six topics and to allow `service_security_group_id` on the MSK brokers. Authentication is IAM: set `enable_msk_iam_auth` and `msk_cluster_arn`. Who creates the topics and grants write is still that team's call.
 6. Confirm the API with a token:
 
 ```bash
@@ -223,9 +223,9 @@ terraform fmt -check -recursive
 
 From the design, still unresolved:
 
-- Kafka is believed to be Amazon MSK. The platform team still has to confirm that, confirm whether authentication is IAM or a username and password, and say who creates the topics and who grants publisher write, including write on the high priority topic.
+- MSK authentication is IAM. The platform team still has to say who creates the topics and who grants publisher write, including write on the high priority topic. Publishers are assumed to be able to reach Kafka and S3 directly.
 - The API Gateway authorizer type is not confirmed (JWT or Lambda), nor which token claim carries the calling service name. This module uses a JWT authorizer and a VPC link to the internal load balancer. The claim is enforced in the service, not in Terraform. Replacing the authorizer is an edit to `apigateway.tf`, not a change to the task.
-- Whether the mail server restricts the From address. A rejection would be a permanent failure in the app. Replace `smtp_from_address` (`notification@companyname.com`) with the real company address.
+- From addresses are not restricted. Replace the placeholder `smtp_from_address` (`notification@companyname.com`) with the real company address.
 - The event JSON schema still has to be shared with publishing teams.
 
 Also required before apply, from this module:
@@ -238,7 +238,7 @@ Also required before apply, from this module:
 - The mail password written into the secret outside Terraform.
 - The six topics, and broker security group ingress.
 - A decision on Teams (Chatbot, after the console authorization, or a webhook).
-- `enable_msk_iam_auth` once the platform confirms IAM. Until then the service speaks plaintext Kafka and the MSK policy is absent. SASL/SCRAM, if chosen instead, is three environment variables in [configuration.md](configuration.md) and is not wired here.
+- `enable_msk_iam_auth` and `msk_cluster_arn`. IAM is the chosen authentication. Until those are set the service speaks plaintext Kafka and the MSK policy is absent. SASL/SCRAM is not the chosen path.
 
 ## Reading the Terraform
 
