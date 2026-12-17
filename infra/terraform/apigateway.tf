@@ -1,19 +1,19 @@
-# HTTP API in front of the internal load balancer. Callers on the network hit
-# this API, not the tasks. The gateway checks the token. The service checks the
-# token again and reads the caller's service name from it.
+# HTTP API in front of the internal load balancer. A publisher signs each
+# request with SigV4 using its own role. API Gateway allows the call only when
+# that role may execute-api:Invoke. The integration then writes two headers:
+# the caller's verified ARN, and a secret only this gateway knows. The service
+# (mode gateway-iam) trusts the ARN only when the secret matches, and maps the
+# role to a service name. Kafka does not pass through here.
 #
-# Open item: the design has not confirmed JWT versus a Lambda authorizer, nor
-# which claim carries the calling service name. This file uses a JWT authorizer
-# (issuer and audience are variables). A Lambda authorizer would replace
-# aws_apigatewayv2_authorizer.jwt and the route authorization_type. The claim
-# that names the caller is enforced in the Java service, not in this authorizer.
-# The authorizer only proves the token was issued by the expected issuer for the
-# expected audience.
+# The AWS parameter-mapping docs do not say that overwrite removes a header the
+# client sent itself. The secret is what stops a caller who reaches the load
+# balancer some other way from inventing the ARN header. The load balancer
+# security group also accepts only the VPC link.
 
 resource "aws_apigatewayv2_api" "service" {
   name          = "${local.name}-http"
   protocol_type = "HTTP"
-  description   = "JWT-protected front door for the email service REST API. Kafka does not pass through here."
+  description   = "IAM-signed front door for the email service REST API. Kafka does not pass through here."
 }
 
 # The VPC link is the private path from API Gateway to the load balancer.
@@ -24,20 +24,10 @@ resource "aws_apigatewayv2_vpc_link" "service" {
   security_group_ids = [aws_security_group.vpc_link.id]
 }
 
-resource "aws_apigatewayv2_authorizer" "jwt" {
-  api_id           = aws_apigatewayv2_api.service.id
-  authorizer_type  = "JWT"
-  identity_sources = ["$request.header.Authorization"]
-  name             = "jwt"
-
-  jwt_configuration {
-    issuer   = var.jwt_issuer
-    audience = var.jwt_audience
-  }
-}
-
 # integration_uri is the listener ARN, not a URL. HTTP_PROXY forwards the method
-# and path unchanged, so the app sees /templates and /emails as the caller sent them.
+# and path unchanged. overwrite: is the mapping form from "Transform API requests
+# for HTTP APIs in API Gateway". userArn is the effective caller after SigV4.
+# For a role, that is the STS assumed-role ARN.
 resource "aws_apigatewayv2_integration" "alb" {
   api_id             = aws_apigatewayv2_api.service.id
   integration_type   = "HTTP_PROXY"
@@ -45,27 +35,30 @@ resource "aws_apigatewayv2_integration" "alb" {
   connection_type    = "VPC_LINK"
   connection_id      = aws_apigatewayv2_vpc_link.service.id
   integration_uri    = aws_lb_listener.http.arn
+
+  request_parameters = {
+    "overwrite:header.x-email-caller-arn"     = "$context.identity.userArn"
+    "overwrite:header.x-email-gateway-secret" = random_password.gateway.result
+  }
 }
 
 # ANY /{proxy+} does not match the bare root, so the root has its own route.
-# Both require a valid token. This is a service-to-service API, so there is no
-# browser CORS configuration. The proxy also forwards /actuator to a caller who
-# already has a valid token. The Java service should not enable actuator
-# endpoints that dump the environment or the heap. The load balancer health
-# check calls the tasks directly and does not go through this proxy.
+# Both require SigV4. This is a service-to-service API, so there is no browser
+# CORS configuration. The proxy also forwards /actuator to a caller who already
+# may invoke the API. Do not enable actuator endpoints that dump the environment
+# or the heap. The load balancer health check calls the tasks directly and does
+# not go through this proxy.
 resource "aws_apigatewayv2_route" "root" {
   api_id             = aws_apigatewayv2_api.service.id
   route_key          = "ANY /"
-  authorization_type = "JWT"
-  authorizer_id      = aws_apigatewayv2_authorizer.jwt.id
+  authorization_type = "AWS_IAM"
   target             = "integrations/${aws_apigatewayv2_integration.alb.id}"
 }
 
 resource "aws_apigatewayv2_route" "proxy" {
   api_id             = aws_apigatewayv2_api.service.id
   route_key          = "ANY /{proxy+}"
-  authorization_type = "JWT"
-  authorizer_id      = aws_apigatewayv2_authorizer.jwt.id
+  authorization_type = "AWS_IAM"
   target             = "integrations/${aws_apigatewayv2_integration.alb.id}"
 }
 
@@ -75,5 +68,5 @@ resource "aws_apigatewayv2_stage" "default" {
   api_id      = aws_apigatewayv2_api.service.id
   name        = "$default"
   auto_deploy = true
-  description = "Only stage. The execute-api hostname is reachable on the internet; the JWT authorizer rejects anonymous calls."
+  description = "Only stage. The execute-api hostname is on the internet. AWS_IAM rejects a call that is not signed by a role allowed to invoke this API."
 }

@@ -136,28 +136,41 @@ variable "db_password_env_name" {
   default     = "SPRING_DATASOURCE_PASSWORD"
 }
 
-# Token issuer for the API Gateway JWT authorizer and for the app's second check of the same token.
-# The design has not confirmed JWT versus a Lambda authorizer; this stack uses JWT until that is decided.
-variable "jwt_issuer" {
-  type        = string
-  description = "HTTPS URL of the token issuer. API Gateway checks it, and the app checks it again."
+# Publishers that may call the REST API. The key is the service name the app
+# uses for ownership. The value is that publisher's IAM role ARN. The event
+# parser stores a source service name of at most 64 characters and does not
+# check the alphabet. This map uses a lowercase slug so the name is safe to
+# compare and to use as an S3 prefix.
+variable "api_callers" {
+  type        = map(string)
+  description = "Map of publishing service name to the IAM role ARN allowed to call the API. The task receives the pairs as a comma-separated list. At least one entry: the service refuses to start in gateway-iam mode with no callers."
 
   validation {
-    condition     = startswith(var.jwt_issuer, "https://")
-    error_message = "jwt_issuer must be an https URL. The HTTP API JWT authorizer rejects anything else."
+    condition     = length(var.api_callers) > 0
+    error_message = "api_callers needs at least one publisher. The service will not start in gateway-iam mode without a caller mapping."
+  }
+
+  validation {
+    condition     = length(distinct(values(var.api_callers))) == length(var.api_callers)
+    error_message = "Each role ARN may appear once in api_callers. One role mapping to two service names is ambiguous, and the service rejects it."
+  }
+
+  validation {
+    condition = alltrue([
+      for name, arn in var.api_callers :
+      can(regex("^[a-z0-9][a-z0-9-]{0,63}$", name)) &&
+      can(regex("^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@/-]+$", arn)) &&
+      !strcontains(arn, "*")
+    ])
+    error_message = "Each api_callers key must be a 1-64 character lowercase slug. Each value must be an IAM role ARN with no wildcard."
   }
 }
 
-# One audience. API Gateway wants a list. The service checks that same string as EMAILSERVICE_SECURITY_AUDIENCE.
-# Which claim carries the calling service name stays an open item. The service default is service_name.
-variable "jwt_audience" {
-  type        = list(string)
-  description = "The one audience the API Gateway and the service both require. Passed to the authorizer as a list and to the task as EMAILSERVICE_SECURITY_AUDIENCE."
-
-  validation {
-    condition     = length(var.jwt_audience) == 1 && alltrue([for value in var.jwt_audience : length(value) > 0])
-    error_message = "jwt_audience must be exactly one non-empty value. The API Gateway and the service both check that same aud."
-  }
+# Publisher roles usually belong to another stack. Attaching here only works for roles in this account.
+variable "attach_api_invoke_policy" {
+  type        = bool
+  description = "When true, attach the execute-api invoke policy to each role in api_callers. Leave false when those roles are managed elsewhere. Roles in another account cannot be attached from here."
+  default     = false
 }
 
 # Where the company mail server lives on the network. The hostname is EMAILSERVICE_SMTP_HOST in app_environment. The CIDR is only the security group.

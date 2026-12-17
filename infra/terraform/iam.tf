@@ -23,11 +23,11 @@ data "aws_iam_policy_document" "ecs_tasks_assume" {
 
 resource "aws_iam_role" "execution" {
   name               = "${local.name}-execution"
-  description        = "ECS agent role: pull the email image, write its logs, read the two injected secrets."
+  description        = "ECS agent role: pull the email image, write its logs, read the injected secrets."
   assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume.json
 }
 
-# Scoped to this repository, this log group and two secrets. GetAuthorizationToken
+# Scoped to this repository, this log group and the injected secrets. GetAuthorizationToken
 # has no resource-level ARN; AWS requires "*". The database secret is included
 # because ECS, not the app, reads it in order to inject SPRING_DATASOURCE_PASSWORD.
 # A customer-managed KMS key on either secret also needs kms:Decrypt for this role.
@@ -62,6 +62,7 @@ data "aws_iam_policy_document" "execution" {
     actions = ["secretsmanager:GetSecretValue"]
     resources = [
       aws_secretsmanager_secret.smtp_password.arn,
+      aws_secretsmanager_secret.gateway.arn,
       one(aws_db_instance.postgres.master_user_secret).secret_arn,
     ]
   }
@@ -168,6 +169,45 @@ data "aws_iam_policy_document" "task_msk" {
     ]
     resources = ["${local.msk_group_arn_prefix}/${var.kafka_consumer_group}*"]
   }
+}
+
+# Identity policy a publisher role needs in order to call this HTTP API.
+# Same-account roles can be granted by this policy alone. HTTP APIs have no
+# resource policy, so a role in another account cannot be granted that way.
+# See docs/deployment.md.
+data "aws_iam_policy_document" "invoke_api" {
+  statement {
+    sid     = "InvokeEmailHttpApi"
+    actions = ["execute-api:Invoke"]
+    resources = [
+      "arn:aws:execute-api:${var.aws_region}:${data.aws_caller_identity.current.account_id}:${aws_apigatewayv2_api.service.id}/$default/*",
+      "arn:aws:execute-api:${var.aws_region}:${data.aws_caller_identity.current.account_id}:${aws_apigatewayv2_api.service.id}/$default/*/*",
+    ]
+  }
+}
+
+resource "aws_iam_policy" "invoke_api" {
+  name        = "${local.name}-invoke-api"
+  description = "Allows execute-api:Invoke on the email HTTP API stage named $default."
+  policy      = data.aws_iam_policy_document.invoke_api.json
+
+  lifecycle {
+    precondition {
+      condition = !var.attach_api_invoke_policy || alltrue([
+        for arn in values(var.api_callers) :
+        startswith(arn, "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/")
+      ])
+      error_message = "attach_api_invoke_policy can only attach roles in this account. A caller in another account must assume a role here."
+    }
+  }
+}
+
+# Optional. The role argument is the name, which is the last path segment of the ARN.
+resource "aws_iam_role_policy_attachment" "api_callers" {
+  for_each = var.attach_api_invoke_policy ? var.api_callers : {}
+
+  role       = element(split("/", each.value), length(split("/", each.value)) - 1)
+  policy_arn = aws_iam_policy.invoke_api.arn
 }
 
 resource "aws_iam_role_policy" "task_msk" {

@@ -21,10 +21,13 @@ desired_count = 3
 # Use the git sha you pushed to ECR.
 image_tag = "git-sha-here"
 
-# Open item: JWT versus a Lambda authorizer is not confirmed. These are the
-# JWT settings used until the platform decides.
-jwt_issuer   = "https://issuer.example.com/"
-jwt_audience = ["email-service"]
+# Service name to the publisher role that may call the API. The name is what
+# the service uses for ownership. Leave attach_api_invoke_policy false unless
+# that role is in this account and this stack should attach the invoke policy.
+api_callers = {
+  order-service = "arn:aws:iam::111122223333:role/order-service-role"
+}
+attach_api_invoke_policy = false
 
 # One /32 per mail host. A wide CIDR lets the tasks reach every host on that port.
 mail_server_cidr_blocks = ["10.1.2.3/32"]
@@ -51,7 +54,7 @@ attachments_bucket_name = "example-company-email-attachments"
 # Do not put a password here. Terraform overwrites capacity, SMTP port and
 # transport, From address, the JDBC URL and username, the bucket and its region,
 # the alert topic and its region, the metrics port, the six topic names, the
-# consumer-group prefix, the issuer, the audience, CloudWatch export, and sampling.
+# consumer-group prefix, the security mode and caller list, CloudWatch export, and sampling.
 # Port 587 in this file makes the transport SMTP_TLS.
 # The OTLP URL below is HTTP on 4318. Set otlp_exporter_cidr_blocks or the
 # tasks cannot reach it. An https collector on 443 needs no extra rule.

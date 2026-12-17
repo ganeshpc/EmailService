@@ -21,6 +21,12 @@ terraform {
       source  = "hashicorp/archive"
       version = "~> 2.0"
     }
+
+    # Generates the shared secret the gateway writes onto every request.
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.0"
+    }
   }
 
   # Remote state is commented out on purpose. Validate this module with
