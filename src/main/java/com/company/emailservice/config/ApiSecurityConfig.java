@@ -9,6 +9,7 @@ import java.util.List;
 import javax.crypto.spec.SecretKeySpec;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -35,13 +36,16 @@ import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.oauth2.jwt.SupplierJwtDecoder;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.access.intercept.AuthorizationFilter;
 import org.springframework.util.StringUtils;
 
 /**
- * JWT resource server for every API except health.
+ * Authentication for every API except health.
  *
- * <p>Template endpoints share this chain. They are authenticated the same way:
- * a bearer token, then the service name from the configured claim. There is no
+ * <p>{@code email-service.security.mode} picks the chain. {@code jwt} is a
+ * resource server: a bearer token, then the service name from the configured
+ * claim. {@code gateway-iam} reads the two headers API Gateway adds and does
+ * not decode a JWT. Template and status endpoints share the chain. There is no
  * browser session and no cookie, so CSRF does not apply. A CSRF attack rides a
  * cookie the browser attaches on its own. This API has no such cookie.
  *
@@ -86,6 +90,7 @@ public class ApiSecurityConfig {
      * @throws Exception when the builder rejects a setting
      */
     @Bean
+    @ConditionalOnProperty(name = "email-service.security.mode", havingValue = "jwt", matchIfMissing = true)
     public SecurityFilterChain apiSecurity(HttpSecurity http) throws Exception {
         http
                 .csrf(AbstractHttpConfigurer::disable)
@@ -97,6 +102,35 @@ public class ApiSecurityConfig {
                 .oauth2ResourceServer(oauth2 -> oauth2
                         .jwt(jwt -> jwt.jwtAuthenticationConverter(this::serviceAuthentication))
                         .authenticationEntryPoint(this::unauthorized)
+                        .accessDeniedHandler(this::forbidden));
+        return http.build();
+    }
+
+    /**
+     * Gateway IAM chain. The filter maps the caller ARN to a service name when
+     * the gateway secret matches. No JWT decoder is created in this mode, so
+     * startup does not contact an identity provider. Health stays open. The
+     * metrics port is still the other chain.
+     *
+     * @param http security builder
+     * @return the API filter chain for {@code gateway-iam}
+     * @throws Exception when the builder rejects a setting
+     */
+    @Bean
+    @ConditionalOnProperty(name = "email-service.security.mode", havingValue = "gateway-iam")
+    public SecurityFilterChain gatewayIamSecurity(HttpSecurity http) throws Exception {
+        GatewayIamFilter gateway = new GatewayIamFilter(
+                objectMapper, security.getGatewaySecret(), security.directory());
+        http
+                .csrf(AbstractHttpConfigurer::disable)
+                .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .authorizeHttpRequests(auth -> auth
+                        .requestMatchers("/actuator/health", "/actuator/health/**").permitAll()
+                        .requestMatchers("/actuator/prometheus").denyAll()
+                        .anyRequest().authenticated())
+                .addFilterBefore(gateway, AuthorizationFilter.class)
+                .exceptionHandling(handlers -> handlers
+                        .authenticationEntryPoint(this::gatewayUnauthorized)
                         .accessDeniedHandler(this::forbidden));
         return http.build();
     }
@@ -143,10 +177,14 @@ public class ApiSecurityConfig {
      * The decoder is built on the first request instead. A down provider fails
      * that request, and the process stays up.
      *
+     * <p>Not created when mode is {@code gateway-iam}. That mode must not decode
+     * a JWT and must not fetch a JWK set at startup or on the first request.
+     *
      * @param environment issuer-uri and jwk-set-uri, when production set them
      * @return the decoder
      */
     @Bean
+    @ConditionalOnProperty(name = "email-service.security.mode", havingValue = "jwt", matchIfMissing = true)
     public JwtDecoder jwtDecoder(Environment environment) {
         String issuer = environment.getProperty("spring.security.oauth2.resourceserver.jwt.issuer-uri");
         String jwkSet = environment.getProperty("spring.security.oauth2.resourceserver.jwt.jwk-set-uri");
@@ -248,6 +286,17 @@ public class ApiSecurityConfig {
                     "invalid_token", "token has no " + claim + " claim", null));
         }
         return new JwtAuthenticationToken(jwt, List.of(), service);
+    }
+
+    /**
+     * 401 for a gateway-iam request that reached the entry point without an
+     * authentication. No Bearer challenge: this mode does not accept a JWT.
+     * The detail matches {@link GatewayIamFilter} so the two 401 paths agree.
+     */
+    private void gatewayUnauthorized(
+            HttpServletRequest request, HttpServletResponse response, AuthenticationException failure)
+            throws java.io.IOException {
+        write(request, response, HttpStatus.UNAUTHORIZED, GatewayIamFilter.UNAUTHORIZED);
     }
 
     /** Answers 401 and a Bearer challenge when the caller has no usable token. */

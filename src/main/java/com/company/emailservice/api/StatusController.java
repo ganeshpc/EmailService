@@ -18,8 +18,10 @@ import org.springframework.web.bind.annotation.RestController;
 /**
  * Polling API for publishers. There is no callback and no status topic.
  *
- * <p>Who may call: any service with a valid bearer token. The token's service
- * name is the only tenant. A caller reads its own rows and no one else's.
+ * <p>Who may call: the service named by the authentication. In {@code jwt} mode
+ * that name is a token claim. In {@code gateway-iam} mode it is the service
+ * mapped from the caller's role. That name is the only tenant. A caller reads
+ * its own rows and no one else's.
  * A non-owner and an unknown event id both get 404 with the same body, so the
  * response does not reveal that some other service's id exists.
  *

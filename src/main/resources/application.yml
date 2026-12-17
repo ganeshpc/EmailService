@@ -207,13 +207,20 @@ email-service:
     # shares:
     #   billing-service: 0.8
   security:
-    # Claim that names the calling service. A token without it is rejected (401).
+    # jwt (default) or gateway-iam. Production sets gateway-iam. jwt with no
+    # issuer and no dev key refuses to start, so an unsigned token is never
+    # accepted by accident. gateway-iam does not decode a JWT.
+    mode: jwt
+    # Claim that names the calling service in jwt mode. A token without it is 401.
     service-name-claim: service_name
-    # No dev-hmac-secret and no audience in this file. Production sets
-    # spring.security.oauth2.resourceserver.jwt.issuer-uri
-    # (SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUER_URI) and
-    # email-service.security.audience. jwk-set-uri is optional and still
-    # requires that issuer. With neither an issuer nor a dev key, startup fails.
+    # No dev-hmac-secret and no audience in this file. jwt mode in production
+    # would set spring.security.oauth2.resourceserver.jwt.issuer-uri and
+    # email-service.security.audience. The chosen production mode is gateway-iam,
+    # which uses the gateway secret and the caller list instead. Both are empty
+    # here. The secret is injected from Secrets Manager and is never given a value
+    # in this file.
+    gateway-secret: ""
+    iam-callers: []
   api:
     # 10 polls per second per calling service. Unused permits are not saved.
     permits-per-period: 10

@@ -27,7 +27,7 @@ flowchart TD
   pub -->|JSON event| normal[email.events.normal]
   pub -->|JSON event, priority high| high[email.events.high]
   pub -->|file bytes under sourceService/| s3[(S3)]
-  pub -->|bearer token| api[Templates and status API]
+  pub -->|SigV4 via API Gateway; dev JWT locally| api[Templates and status API]
 
   normal --> nlis[Consumer group prefix-normal]
   high --> hlis[Consumer group prefix-high]
@@ -418,7 +418,7 @@ The first registration claims the id for that service. A different service that 
 
 ### API
 
-All three routes use the same bearer token as the status API. The token's `service_name` claim is the caller. Mint one with `scripts/mint-token <service>`.
+All three routes use the same authentication as the status API. Locally (the default `jwt` mode) that is a bearer token whose `service_name` claim is the caller; mint one with `scripts/mint-token <service>`. In production the caller is the publisher's IAM role, mapped to a service name (see [Status API and authentication](#status-api-and-authentication)).
 
 Register the next version. 201, with `Location: /templates/{id}/versions/{version}`.
 
@@ -502,24 +502,47 @@ scripts/read-topic email.dlt
 
 ## Status API and authentication
 
-Publishers poll for results. There is no callback. A bearer token goes in the `Authorization` header (`Authorization: Bearer <token>`). The token is a JWT. This service is a resource server: it checks the token and reads the caller's name from a claim. It does not mint production tokens and it does not keep a session. The ideas are in [docs/concepts.md](docs/concepts.md#jwt-bearer-tokens-and-resource-servers).
+Publishers poll for results. There is no callback. Production does not use a JWT. Amazon API Gateway authorizes each call with AWS IAM (SigV4). A publisher signs with its own role. There is no identity provider. The ideas are in [docs/concepts.md](docs/concepts.md#authentication-and-authorization).
 
-The company gateway checks the token once at the edge. This service checks it again.
+The gateway writes two headers the service trusts only together, in `email-service.security.mode=gateway-iam`:
 
-- `iss` is who minted the token. Production must set `spring.security.oauth2.resourceserver.jwt.issuer-uri` (`SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUER_URI`). It is required even when `jwk-set-uri` supplies the signing keys. A token whose `iss` is missing or different is 401.
-- `aud` is which API the token was minted for. Production must set `email-service.security.audience` (`EMAIL_SERVICE_SECURITY_AUDIENCE`). There is no default. A token for another audience, or a token with no `aud`, is 401. Startup fails if an issuer or a JWK set is configured and the audience is missing.
-- Expiry and not-before are checked as well.
+- `x-email-caller-arn` is `$context.identity.userArn`. For a role that is the STS assumed-role ARN, such as `arn:aws:sts::123456789012:assumed-role/order-service-role/session-name`.
+- `x-email-gateway-secret` is a random secret of at least 32 characters. Terraform gives the same value to the task, from Secrets Manager, as `EMAILSERVICE_SECURITY_GATEWAYSECRET`. It is not a plain environment value in the task definition.
 
-```yaml
-spring.security.oauth2.resourceserver.jwt.issuer-uri: https://login.example.com/
-email-service.security.audience: email-service
+The service compares the secret in constant time. Missing or wrong is 401, and the body does not say which check failed. It then reads the ARN. An assumed-role ARN and a role ARN both work. The match is account plus role name, so a path on the configured ARN (`role/team/order-service-role`) still matches an assumed-role ARN that has no path. `EMAILSERVICE_SECURITY_IAMCALLERS` is a comma-separated list of `roleArn=serviceName`. An IAM user, the account root, a malformed ARN, or two ARNs joined by a comma is 401. A role that is not in the list is 403. `Authorization` is ignored. Health stays open.
+
+A caller then sees only its own rows. Another service's event is 404, the same body as a missing id. The poll limit is still per service.
+
+The local profile leaves the mode at `jwt`. `scripts/mint-token` still signs a dev JWT with the local HMAC key. That is the path the samples below use. Do not deploy that key.
+
+To try the gateway path on a laptop, leave `application-local.yml` as it is and export the mode for one run. The secret below is an example for that shell, not a value stored for the app:
+
+```bash
+export EMAILSERVICE_SECURITY_MODE=gateway-iam
+export EMAILSERVICE_SECURITY_GATEWAYSECRET='local-gateway-secret-at-least-32-characters'
+export EMAILSERVICE_SECURITY_IAMCALLERS='arn:aws:iam::123456789012:role/order-service-role=order-service,arn:aws:iam::123456789012:role/billing-service-role=billing-service'
+./mvnw spring-boot:run -Dspring-boot.run.profiles=local
 ```
 
-`jwk-set-uri` is optional. When it is set, the keys come from that URL and `iss` is still checked against `issuer-uri`. When only `issuer-uri` is set, the service learns the key URL from the issuer's discovery document. That fetch happens on the first request, not at startup. An identity-provider blip during a deploy does not crash the process. A request during the blip fails, and the next request tries discovery again.
+`scripts/call-api-as-gateway` sends the two headers. It reads the secret from the environment. Point the ARN at the assumed-role form the gateway would send:
 
-The default configuration has no issuer, no audience, and no signing key. The process refuses to start. The `local` profile sets `email-service.security.dev-hmac-secret` and `email-service.security.audience` (`email-service`). `scripts/mint-token` signs with that key and that audience. `--audience other-api` mints a token this service rejects. Do not deploy the key. Dev tokens are not issuer-checked. Audience is still required.
+```bash
+scripts/call-api-as-gateway \
+  'arn:aws:sts::123456789012:assumed-role/order-service-role/local' \
+  GET /emails/sample-full-content-1/status
+```
 
-The claim that names the calling service is `email-service.security.service-name-claim` (default `service_name`). A token without it is 401.
+A different secret in the environment for that one command is a 401. The app keeps the secret it was started with. An assumed-role ARN whose role is not in the list is 403.
+
+`jwt` mode, when you do use it, checks the token again:
+
+- `iss` is who minted the token. Set `spring.security.oauth2.resourceserver.jwt.issuer-uri` (`SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUERURI`). It is required in that mode even when `jwk-set-uri` supplies the signing keys. `gateway-iam` does not set it and does not fetch a key set.
+- `aud` is which API the token was minted for. Set `email-service.security.audience` (`EMAILSERVICE_SECURITY_AUDIENCE`). A token for another audience, or a token with no `aud`, is 401.
+- Expiry and not-before are checked as well.
+
+The default configuration has no issuer, no audience, and no signing key, and the mode is `jwt`, so the process refuses to start. The `local` profile sets `email-service.security.dev-hmac-secret` and `email-service.security.audience` (`email-service`). `scripts/mint-token` signs with that key and that audience. `--audience other-api` mints a token this service rejects. Dev tokens are not issuer-checked. Audience is still required.
+
+The claim that names the calling service in `jwt` mode is `email-service.security.service-name-claim` (default `service_name`). A token without it is 401.
 
 | Method and path | Who | Success | Errors |
 | --- | --- | --- | --- |
@@ -662,7 +685,7 @@ Tests start their own Kafka and Postgres with Testcontainers. Delivery tests use
 ./mvnw verify
 ```
 
-`./mvnw -q verify` is the same suite without the progress log. The suite is 159 tests.
+`./mvnw -q verify` is the same suite without the progress log. The suite is 168 tests.
 
 ## Project layout
 
@@ -688,7 +711,8 @@ Packages are by feature, not by layer. The base package is `com.company.emailser
 | `docker/` | Prometheus scrape config, the Grafana dashboard, and the Jaeger image health check. |
 | `scripts/publish` | Send one event file. Key is the event id. |
 | `scripts/read-topic` | Print a topic, including headers. |
-| `scripts/mint-token` | Print a one-hour dev JWT. |
+| `scripts/mint-token` | Print a one-hour dev JWT. `jwt` mode. |
+| `scripts/call-api-as-gateway` | Call the local API with the two headers API Gateway would add. `gateway-iam` mode. |
 | `scripts/register-template` | Register one template version as a service. |
 | `scripts/upload-attachment` | Upload a local file to `<service>/<name>`. |
 | `scripts/create-topics.sh` | The six topics. Used by compose. |

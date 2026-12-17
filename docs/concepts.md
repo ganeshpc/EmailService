@@ -171,7 +171,23 @@ The classifier walks the cause chain because Simple Java Mail wraps the Jakarta 
 
 Addresses inside a reason are masked before the reason is stored or logged.
 
+## Authentication and authorization
+
+Authentication answers who is calling. Authorization answers what that caller may see. This service does both, and they are different steps.
+
+Production authentication is AWS IAM at Amazon API Gateway. A publisher signs the HTTP request with SigV4 using its own role, the same kind of role it already uses for Kafka and S3. There is no identity provider and no JWT in that path. API Gateway allows the call only when that role's policy permits `execute-api:Invoke` on this API. The integration then writes two headers: `x-email-caller-arn` (the verified caller, an STS assumed-role ARN for a role) and `x-email-gateway-secret` (a random secret Terraform shares with the task).
+
+The AWS mapping docs do not say that `overwrite` removes a header the client sent itself. A caller who reached the load balancer without the gateway could otherwise invent `x-email-caller-arn`. The secret is the check that the request came through the gateway: the service compares it in constant time and answers 401 when it is missing or wrong, with a body that does not say which. The load balancer security group also accepts traffic only from the VPC link.
+
+`email-service.security.mode=gateway-iam` reads those headers and ignores `Authorization`. It accepts an assumed-role ARN or a role ARN, keeps the account and the role name, and drops any IAM path (an assumed-role ARN does not carry the path). The configured list `roleArn=serviceName` maps that pair to a publishing service. An IAM user, the account root, a malformed value, or two ARNs joined by a comma is 401. A role that is not in the list is 403. Health stays open, with no headers.
+
+Authorization is unchanged after that. The authentication's name is the service. A caller reads its own templates and statuses. Another service's row is 404, the same body as a missing row. The poll limiter is still per service.
+
+The local profile and the tests stay on `jwt` mode, described next. `scripts/mint-token` is that mode. `scripts/call-api-as-gateway` is the local stand-in for the two gateway headers. Do not put `gateway-iam` in `application-local.yml`. Pass the mode, the secret, and the caller list in the environment when you want to try it.
+
 ## JWT, bearer tokens, and resource servers
+
+This is `email-service.security.mode=jwt`, the default. Production does not use it. A laptop and the test suite do.
 
 A bearer token is a string the caller sends on every request in the `Authorization` header (`Authorization: Bearer <token>`). Possession of the token is the credential. There is no session cookie.
 
@@ -179,10 +195,10 @@ The token this service expects is a JWT: three base64url parts (header, claims, 
 
 A resource server protects resources. It does not log the caller in and it does not mint tokens. [`ApiSecurityConfig`](../src/main/java/com/company/emailservice/config/ApiSecurityConfig.java) checks the token and reads the caller's name from the `service_name` claim (`email-service.security.service-name-claim`). A token without that claim is 401: the signature may be valid, and the service still does not know who is calling.
 
-The company gateway checks the token at the edge. This service checks it again. The gateway's check is not a promise that every request arrived through the gateway, and a token minted for some other API is still a valid signature. The second check is what makes the token mean "this caller, for this API":
+In `jwt` mode a token minted for some other API is still a valid signature. The audience and issuer checks are what make the token mean "this caller, for this API":
 
-- Production requires `spring.security.oauth2.resourceserver.jwt.issuer-uri`. A key set proves the signature. It does not prove the issuer named in the token. A token whose `iss` is missing or different is 401.
-- Production requires `email-service.security.audience`. A token for another audience, or a token with no `aud`, is 401. Startup fails if an issuer or a JWK set is configured and the audience is missing.
+- `jwt` mode requires `spring.security.oauth2.resourceserver.jwt.issuer-uri` when it is used as a real issuer. A key set proves the signature. It does not prove the issuer named in the token. A token whose `iss` is missing or different is 401. `gateway-iam` does not set this and does not fetch keys.
+- `jwt` mode requires `email-service.security.audience`. A token for another audience, or a token with no `aud`, is 401. Startup fails if an issuer or a JWK set is configured and the audience is missing.
 - Expiry and not-before are checked as well.
 
 The default configuration has no issuer, no audience, and no signing key, so the process refuses to start. The `local` profile sets a dev HMAC secret and the audience `email-service`. [`scripts/mint-token`](../scripts/mint-token) signs with that key. Dev tokens are not issuer-checked. Audience is still required. Do not deploy the dev key.

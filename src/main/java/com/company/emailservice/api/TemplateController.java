@@ -28,7 +28,8 @@ import org.springframework.web.bind.annotation.RestController;
 /**
  * Registry for immutable template versions.
  *
- * <p>Who may call: the service named by the bearer token. The first
+ * <p>Who may call: the service named by the authentication (a JWT claim, or the
+ * role mapped in {@code gateway-iam} mode). The first
  * {@code POST} of an id claims it for that service. Later versions are
  * owner-only. The server assigns the version number (the first is 1, then
  * one more than the highest stored). The caller does not send a number, so

@@ -36,9 +36,12 @@ Do not activate the `local` profile in production. It installs a dev HMAC key.
 | `email-service.observability.alert-topic-arn` | `EMAILSERVICE_OBSERVABILITY_ALERTTOPICARN` | empty | Required if alerts should publish. Empty disables them. |
 | `email-service.observability.alert-region` | `EMAILSERVICE_OBSERVABILITY_ALERTREGION` | `us-east-1` | Set when the topic is in another region. |
 | `email-service.observability.metrics-port` | `EMAILSERVICE_OBSERVABILITY_METRICSPORT` | `8081` | Optional. Prometheus port. Not on the API load balancer. |
-| `spring.security.oauth2.resourceserver.jwt.issuer-uri` | `SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUERURI` | empty | Required. Startup fails without an issuer or the dev HMAC key. |
-| `email-service.security.audience` | `EMAILSERVICE_SECURITY_AUDIENCE` | empty | Required. Expected `aud`. |
-| `email-service.security.service-name-claim` | `EMAILSERVICE_SECURITY_SERVICENAMECLAIM` | `service_name` | Set when the token uses another claim. |
+| `email-service.security.mode` | `EMAILSERVICE_SECURITY_MODE` | `jwt` | Production sets `gateway-iam`. `jwt` is the local profile and the tests. |
+| `email-service.security.gateway-secret` | `EMAILSERVICE_SECURITY_GATEWAYSECRET` | empty | Required in `gateway-iam`. At least 32 characters. ECS injects it from Secrets Manager. It is not a plain environment value in the task definition, and it is never logged. |
+| `email-service.security.iam-callers` | `EMAILSERVICE_SECURITY_IAMCALLERS` | empty | Required in `gateway-iam`. Comma-separated `roleArn=serviceName` entries. A path on the role ARN is ignored when matching the assumed-role ARN. |
+| `spring.security.oauth2.resourceserver.jwt.issuer-uri` | `SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUERURI` | empty | `jwt` mode only. Not set in production. `gateway-iam` does not decode a JWT and does not contact an identity provider. |
+| `email-service.security.audience` | `EMAILSERVICE_SECURITY_AUDIENCE` | empty | `jwt` mode only. Expected `aud`. The local profile sets `email-service`. |
+| `email-service.security.service-name-claim` | `EMAILSERVICE_SECURITY_SERVICENAMECLAIM` | `service_name` | `jwt` mode only. The claim that names the caller. |
 | `management.cloudwatch.metrics.export.enabled` | `MANAGEMENT_CLOUDWATCH_METRICS_EXPORT_ENABLED` | `false` | Set `true` when the task role can publish metrics. |
 | `management.cloudwatch.metrics.export.namespace` | `MANAGEMENT_CLOUDWATCH_METRICS_EXPORT_NAMESPACE` | `email-service` | Optional. |
 | `management.otlp.tracing.endpoint` | `MANAGEMENT_OTLP_TRACING_ENDPOINT` | `http://localhost:4318/v1/traces` | Required if traces should leave the task. |

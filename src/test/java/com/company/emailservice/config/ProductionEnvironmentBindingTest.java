@@ -56,6 +56,9 @@ class ProductionEnvironmentBindingTest {
         expected.put("email-service.observability.alert-topic-arn", "EMAILSERVICE_OBSERVABILITY_ALERTTOPICARN");
         expected.put("email-service.observability.alert-region", "EMAILSERVICE_OBSERVABILITY_ALERTREGION");
         expected.put("email-service.observability.metrics-port", "EMAILSERVICE_OBSERVABILITY_METRICSPORT");
+        expected.put("email-service.security.mode", "EMAILSERVICE_SECURITY_MODE");
+        expected.put("email-service.security.gateway-secret", "EMAILSERVICE_SECURITY_GATEWAYSECRET");
+        expected.put("email-service.security.iam-callers", "EMAILSERVICE_SECURITY_IAMCALLERS");
         expected.put("email-service.security.audience", "EMAILSERVICE_SECURITY_AUDIENCE");
         expected.put("email-service.security.service-name-claim", "EMAILSERVICE_SECURITY_SERVICENAMECLAIM");
         expected.put("email-service.retention.period", "EMAILSERVICE_RETENTION_PERIOD");

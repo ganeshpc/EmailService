@@ -199,8 +199,8 @@ Both status endpoints are rate limited. Publishers are told to poll with backoff
 ## Security and deployment
 
 - **Hosting:** the service runs on AWS and reads S3 through its IAM role, with no stored keys.
-- **API access:** all API traffic goes through a gateway that validates the caller's token. The service sits in a private subnet reachable only from the gateway, via security groups or a private link.
-- **Authorization:** the gateway only proves who the caller is. The service reads the caller's service name from the validated token claims and enforces ownership, as in the table above. Spring Security validates the token a second time.
+- **API access:** the REST API uses AWS IAM (SigV4) at Amazon API Gateway. There is no identity provider. A publisher signs with its own role. The gateway allows the call only when that role may `execute-api:Invoke`. The integration adds `x-email-caller-arn` (`$context.identity.userArn`, the STS assumed-role ARN) and `x-email-gateway-secret`. The service, in mode `gateway-iam`, trusts the ARN only when the secret matches, because the mapping docs do not promise that `overwrite` removes a header the client sent. The internal load balancer accepts traffic only from the VPC link. `jwt` mode remains for a laptop and the tests.
+- **Authorization:** the gateway proves which role called. The service maps that role (account and role name; the IAM path is ignored) to a service name and enforces ownership, as in the table above. A service sees only its own templates and statuses.
 - **Kafka access:** events do not pass through the gateway. Kafka is Amazon MSK, reached over the private network with security group rules. Authentication is IAM through the task role. No Kafka password is stored. Who creates the topics and grants publisher write permission, including write on the high priority topic, is still open. Each publisher may write only to the input topics. Publishers are assumed to be able to reach Kafka and S3 directly. This service does not proxy those calls.
 - **Content safety:** sanitize HTML for every publisher in full content mode with the OWASP Java HTML Sanitizer (it strips scripts and event handlers and keeps normal formatting), validate input, cap sizes, and HTML-escape template values by default.
 - **Privacy:** never log email bodies or full recipient lists.
@@ -379,7 +379,7 @@ The code must be readable by someone new to this project and, possibly, new to K
 
 - [x] MSK authentication is IAM through the task role. No Kafka password is stored.
 - [ ] Who creates the topics and grants publisher write permission, including permission to write to the high priority topic, is still open. Publishers are assumed to be able to reach Kafka and S3 directly.
-- [ ] Confirm with the platform team the Amazon API Gateway authorizer type (JWT or Lambda), which token claim carries the calling service name, and the private link to the internal load balancer.
+- [x] API authentication is IAM SigV4 at Amazon API Gateway. There is no identity provider. The service maps the caller's role to a service name. The private path is the VPC link to the internal load balancer.
 - [x] From addresses are not restricted. Publishers may set any from address. The service does not keep an allow-list.
 - [ ] Replace the placeholder domain in notification@companyname.com with the real company domain.
 - [ ] Share the event JSON schema with publishing teams.
