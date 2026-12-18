@@ -1,0 +1,100 @@
+id: templates
+title: Template versions
+gif: 05-templates.gif
+scenes:
+  - id: register
+    file: src/main/java/com/company/emailservice/template/TemplateRepository.java
+    anchor: "public RegisteredVersion register(String owningService, String templateId, TemplateDraft draft)"
+    end: "(max == null ? 0 : max) + 1"
+    pad_after: 4
+    hold: 5.8
+    highlight:
+      - "ON CONFLICT (template_id) DO NOTHING"
+      - "FOR UPDATE"
+      - "TemplateIdTakenException"
+      - "(max == null ? 0 : max) + 1"
+    caption: >
+      The owner row is inserted, and a conflict does nothing. The same
+      transaction locks that row and reads the owner. A different service
+      throws TemplateIdTakenException. The same service inserts version
+      max plus one. This class never updates or deletes a version, so an
+      event keeps the wording it named.
+
+  - id: render-checks
+    file: src/main/java/com/company/emailservice/template/TemplateRenderer.java
+    anchor: "StoredTemplate template = load(templateId, version);"
+    end: 'throw new TemplateException("missing required variables: "'
+    pad_after: 2
+    hold: 5.4
+    highlight:
+      - "unknown template "
+      - "belongs to another service"
+      - "missing required variables:"
+    caption: >
+      An unknown version throws. So does a template owned by another service:
+      sourceService must be the owner. A required name that is missing or null
+      throws. Those failures are permanent. A retry will not make the variable
+      appear.
+
+  - id: subject
+    file: src/main/java/com/company/emailservice/template/TemplateRenderer.java
+    anchor: "String subject = applyPlain(template.subject(), values);"
+    end: "String safeHtml = sanitizer.sanitize(html);"
+    pad_after: 1
+    hold: 5.6
+    highlight:
+      - "rendered subject contains a line break"
+      - "sanitizer.sanitize(html)"
+      - 'checkBytes("rendered body", safeHtml, maxBody)'
+    caption: >
+      The subject is rendered as plain text. A blank subject is rejected, and
+      so is a line break, which would start a second mail header. The HTML is
+      rendered, then sanitized. Both the rendered HTML and the sanitized HTML
+      are checked against the body byte cap.
+
+  - id: escaping
+    file: src/main/java/com/company/emailservice/template/TemplateEngine.java
+    anchor: "public String renderHtml(String source, Map<String, Object> data)"
+    end: "return apply(plain, source, data);"
+    pad_before: 7
+    hold: 5.6
+    highlight:
+      - "return apply(html, source, data);"
+      - "return apply(plain, source, data);"
+    caption: >
+      renderHtml escapes a normal {{name}}, so a < in a value becomes &lt;.
+      Triple braces and {{& name}} do not escape. renderPlain does not escape
+      either, because the subject and the text part are not HTML. The
+      sanitizer still runs on the rendered HTML afterward.
+
+  - id: partials
+    file: src/main/java/com/company/emailservice/template/TemplateEngine.java
+    anchor: "if (PARTIAL.matcher(source).find())"
+    end: "helpers beyond if, unless, each and with are not allowed"
+    pad_after: 1
+    hold: 5.2
+    highlight:
+      - 'throw new TemplateRejectedException("partials are not allowed")'
+      - "decorators are not allowed"
+      - "helpers beyond if, unless, each and with are not allowed"
+    caption: >
+      check rejects a partial, written {{> name}}, and it rejects decorators
+      and subexpressions. The helpers that remain are if, unless, each, and
+      with. The loader a partial would call throws instead of reading a file.
+      check runs again before every render.
+
+  - id: sanitizer
+    file: src/main/java/com/company/emailservice/event/HtmlBodySanitizer.java
+    anchor: "private static final PolicyFactory POLICY = Sanitizers.FORMATTING"
+    end: "return POLICY.sanitize(html);"
+    pad_before: 4
+    hold: 5.2
+    highlight:
+      - "Sanitizers.FORMATTING"
+      - "Sanitizers.TABLES"
+      - "POLICY.sanitize(html)"
+    caption: >
+      Sanitizing is a different step from escaping. This policy keeps
+      formatting, blocks, links, and tables. Scripts and event handlers are
+      not on the list, so they are removed. Full-content HTML takes this path,
+      and so does HTML that a template just rendered.

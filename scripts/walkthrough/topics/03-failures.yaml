@@ -1,0 +1,102 @@
+id: failures
+title: Failures, retries, dead letters
+gif: 03-failures.gif
+scenes:
+  - id: branch
+    file: src/main/java/com/company/emailservice/consumer/EmailEventProcessor.java
+    anchor: "if (classifier.redeliverInstead(failure))"
+    end: "signals.retried(classified, failureCount, next.get(), content.sourceService());"
+    pad_after: 3
+    hold: 6.0
+    highlight:
+      - "redeliverInstead(failure)"
+      - "schedule.nextTopic(classified.bucket(), failureCount)"
+      - "publisher.publishRetry("
+      - "acknowledgment.acknowledge();"
+    caption: >
+      redeliverInstead means a database, Kafka, or publish-timeout error. It is
+      rethrown, the offset stays put, and nothing is dead-lettered. Otherwise
+      the failure is classified. A retry topic gets the original JSON and the
+      row stays PENDING. No next topic is permanent.
+
+  - id: smtp-code
+    file: src/main/java/com/company/emailservice/failure/FailureClassifier.java
+    anchor: "private static ClassifiedFailure fromSmtpCode"
+    end: "FailureKind.UNKNOWN, reason, code, false);"
+    hold: 6.2
+    highlight:
+      - "series == 4"
+      - "FailureKind.REJECTED_RECIPIENT"
+      - "FailureKind.SMTP_5XX"
+    caption: >
+      A 4xx reply is temporary and raises the circuit-breaker signal. A 5xx
+      is permanent. One aimed at a rejected recipient does not raise the
+      signal. Any other 5xx does, because a 5xx on every message means the
+      server is refusing work. A code that is neither stays unknown.
+
+  - id: next-topic
+    file: src/main/java/com/company/emailservice/failure/RetrySchedule.java
+    anchor: "public Optional<String> nextTopic(FailureBucket bucket, int failureCount)"
+    end: "return Optional.ofNullable(topic);"
+    hold: 5.6
+    highlight:
+      - "FailureBucket.PERMANENT"
+      - "getMaxUnknownAttempts()"
+      - "topics.getRetry30s()"
+      - "topics.getRetry1h()"
+    caption: >
+      A permanent failure has no next topic. An unknown failure also stops
+      once the count passes max-unknown-attempts. Otherwise the first failure
+      goes to the 30-second topic, the second to 5 minutes, and the third to
+      1 hour. A fourth failure has nothing left and is dead-lettered.
+
+  - id: jitter
+    file: src/main/java/com/company/emailservice/failure/RetrySchedule.java
+    anchor: "public Instant dueAt(Duration delay, double jitterRatio, DoubleSupplier unitRandom, Instant now)"
+    end: "return now.plusMillis(millis);"
+    pad_before: 12
+    hold: 5.4
+    highlight:
+      - "Math.clamp(jitterRatio, 0d, 1d)"
+      - "double factor = 1d + ((unit * 2d) - 1d) * ratio;"
+      - "return now.plusMillis(millis);"
+    caption: >
+      The due instant is now plus the delay, times a factor in 1 ± the jitter
+      ratio. The ratio is clamped from 0 to 1, so 0 waits exactly the
+      configured delay. The result is never earlier than now. The caller
+      stores it as email-due-at.
+
+  - id: wait
+    file: src/main/java/com/company/emailservice/failure/RetryListener.java
+    anchor: "Instant due = dueAt(record);"
+    end: "publisher.republishToMain(record.key(), record.value(), record.headers());"
+    pad_before: 1
+    pad_after: 6
+    hold: 5.8
+    highlight:
+      - "if (waitMs > 0)"
+      - "pauseUntilDue(record, consumer, waitMs);"
+      - "publisher.republishToMain(record.key(), record.value(), record.headers());"
+      - "acknowledgment.acknowledge();"
+    caption: >
+      The listener does not sleep. If the due time is ahead, it seeks back,
+      pauses only that partition, and returns. Other partitions keep moving.
+      When the record is due, the original JSON goes back to the main topic
+      for its priority, and only then is the offset committed.
+
+  - id: dead-letter
+    file: src/main/java/com/company/emailservice/consumer/EmailEventProcessor.java
+    anchor: "private void permanent("
+    end: "signals.deadLettered(classified);"
+    pad_after: 1
+    hold: 6.4
+    highlight:
+      - "publisher.publishDeadLetter(key, payload, done, original, classified);"
+      - "statuses.markFailed(eventId, classified.reason());"
+      - "acknowledgment.acknowledge();"
+    caption: >
+      The original JSON is published to email.dlt first, then the row is
+      marked FAILED, then the offset is committed. Nothing in this service
+      consumes that topic. A crash after the publish and before the status
+      update leaves the row PENDING, so a redelivery dead-letters again and
+      then records the failure.

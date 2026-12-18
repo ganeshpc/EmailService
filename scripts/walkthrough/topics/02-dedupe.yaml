@@ -1,0 +1,97 @@
+id: dedupe
+title: The PENDING claim
+gif: 02-dedupe.gif
+scenes:
+  - id: outcomes
+    file: src/main/java/com/company/emailservice/status/Claim.java
+    anchor: "public enum Claim {"
+    end: "TERMINAL"
+    pad_after: 1
+    hold: 5.4
+    highlight:
+      - "FRESH,"
+      - "RESUME,"
+      - "TERMINAL"
+    caption: >
+      The claim has three answers. FRESH means this attempt inserted the row.
+      RESUME means the row is still PENDING, so this attempt continues it and
+      reuses the Message-ID already stored. TERMINAL means SENT or FAILED:
+      do not send, and do commit the offset.
+
+  - id: insert
+    file: src/main/java/com/company/emailservice/status/SendStatusRepository.java
+    anchor: "public Claimed claim(String eventId, String sourceService, String correlationId)"
+    end: "return new Claimed(Claim.FRESH, generated);"
+    hold: 5.6
+    highlight:
+      - "messageIds.generate()"
+      - "ON CONFLICT (event_id) DO NOTHING"
+      - "return new Claimed(Claim.FRESH, generated);"
+    caption: >
+      claim generates a Message-ID and inserts a PENDING row with it. The event
+      id is the primary key. ON CONFLICT DO NOTHING, so a second insert does
+      not overwrite the row. Only the winner returns FRESH and uses the id it
+      just generated.
+
+  - id: resume
+    file: src/main/java/com/company/emailservice/status/SendStatusRepository.java
+    anchor: "SELECT status, message_id FROM send_status WHERE event_id = ?"
+    end: "return new Claimed(Claim.RESUME, assignIfMissing(eventId));"
+    pad_before: 1
+    hold: 5.6
+    highlight:
+      - "return new Claimed(Claim.TERMINAL, existing.messageId());"
+      - "return new Claimed(Claim.RESUME, existing.messageId());"
+      - "assignIfMissing(eventId)"
+    caption: >
+      When the insert does not win, the stored status and message id are read.
+      Anything other than PENDING is terminal, and this attempt must not send.
+      A PENDING row that already has an id is resumed with that same id. A
+      null id is filled in by assignIfMissing.
+
+  - id: assign
+    file: src/main/java/com/company/emailservice/status/SendStatusRepository.java
+    anchor: "private String assignIfMissing(String eventId)"
+    end: "is PENDING with no message id after the conditional update"
+    pad_after: 3
+    hold: 5.8
+    highlight:
+      - "messageIds.generate()"
+      - "AND message_id IS NULL"
+      - "storedIds.get(0)"
+    caption: >
+      A legacy PENDING row can have a null message id. The update writes one
+      only while the column is still null. The other instance waits on the
+      row lock, then matches nothing. Both read the column back, so neither
+      sends an id it did not store.
+
+  - id: message-id
+    file: src/main/java/com/company/emailservice/status/MessageIds.java
+    anchor: "public MessageIds(EmailServiceProperties properties)"
+    end: 'return "<" + UUID.randomUUID() + "@" + domain + ">";'
+    pad_after: 1
+    hold: 5.8
+    highlight:
+      - "smtp.messageIdDomain"
+      - "domainOf(smtp.fromAddress)"
+      - 'return "<" + UUID.randomUUID() + "@" + domain + ">";'
+    caption: >
+      Publishers do not supply a Message-ID. generate builds <uuid@domain>,
+      angle brackets included. The domain is email-service.smtp.message-id-domain
+      when that is set, otherwise the domain of the configured from address.
+      A value that is not a hostname throws here, and startup fails.
+
+  - id: mark-sent
+    file: src/main/java/com/company/emailservice/status/SendStatusRepository.java
+    anchor: "public void markSent(String eventId)"
+    end: "was not PENDING when marking SENT"
+    pad_after: 2
+    hold: 5.4
+    highlight:
+      - "status = 'SENT'"
+      - "status = 'PENDING'"
+      - "was not PENDING when marking SENT"
+    caption: >
+      markSent sets the row to SENT only while it is still PENDING, and clears
+      any failure reason. If the row is no longer PENDING, the update throws.
+      The processor does not commit the offset for a write that did not happen.

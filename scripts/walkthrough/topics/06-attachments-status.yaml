@@ -1,0 +1,120 @@
+id: attachments-status
+title: Attachments and the status API
+gif: 06-attachments-status.gif
+scenes:
+  - id: fetch
+    file: src/main/java/com/company/emailservice/attachment/AttachmentStore.java
+    anchor: "if (refs == null || refs.isEmpty())"
+    end: "sizes.add(size);"
+    hold: 5.4
+    highlight:
+      - "return List.of();"
+      - "rejectForeign(ref, sourceService);"
+      - "headSize(ref)"
+      - "does not match object size"
+    caption: >
+      The event carries a reference, not the file. An empty list returns
+      before any S3 call. A wrong bucket or key prefix is rejected with no
+      network call either. HeadObject then reads the size. Over the cap, or
+      a sizeBytes mismatch, throws before the body is downloaded.
+
+  - id: prefix
+    file: src/main/java/com/company/emailservice/attachment/AttachmentStore.java
+    anchor: "static boolean allowedKey(String key, String sourceService)"
+    end: '"..".equals(segment)'
+    pad_after: 4
+    hold: 5.0
+    highlight:
+      - 'sourceService + "/"'
+      - '".".equals(segment)'
+      - '"..".equals(segment)'
+    caption: >
+      The key must start with sourceService/ and must continue past that
+      prefix. An empty segment, a single dot, or a dot-dot is refused. That
+      blocks a key such as order-service/../billing-service/file, which has
+      the right opening and still names another service's object.
+
+  - id: status
+    file: src/main/java/com/company/emailservice/api/StatusController.java
+    anchor: "public StatusView status(@PathVariable String eventId, Authentication authentication)"
+    end: "orElseThrow(() -> new QueryProblem(HttpStatus.NOT_FOUND, NOT_VISIBLE));"
+    pad_before: 14
+    hold: 5.0
+    highlight:
+      - "authentication.getName()"
+      - "limiter.acquire(caller)"
+      - "findVisible(eventId, caller)"
+      - "HttpStatus.NOT_FOUND"
+    caption: >
+      The caller's name is the authenticated service. One permit is taken for
+      that service, then findVisible loads the row only when the event id and
+      the source service both match. Another service's id and an unknown id
+      throw the same 404.
+
+  - id: gateway
+    file: src/main/java/com/company/emailservice/config/GatewayIamFilter.java
+    anchor: 'path.equals("/actuator/health")'
+    end: "setAuthentication(new GatewayCaller(service));"
+    pad_before: 1
+    hold: 6.0
+    highlight:
+      - 'path.equals("/actuator/health")'
+      - "secretMatches(singleHeader(request, SECRET_HEADER))"
+      - "IamCallerDirectory.parseCaller(arn)"
+      - "HttpStatus.FORBIDDEN"
+      - "new GatewayCaller(service)"
+    caption: >
+      Health passes through with no headers. Any other path must match the
+      gateway secret before the ARN is read. A bad secret or a rejected ARN
+      is 401, the same body either way. A role that is not in the caller list
+      is 403. Controllers then see the service name.
+
+  - id: jwt-chain
+    file: src/main/java/com/company/emailservice/config/ApiSecurityConfig.java
+    anchor: "public SecurityFilterChain apiSecurity(HttpSecurity http)"
+    end: "jwtAuthenticationConverter(this::serviceAuthentication)"
+    hold: 5.0
+    highlight:
+      - 'permitAll()'
+      - 'denyAll()'
+      - "anyRequest().authenticated()"
+      - "serviceAuthentication"
+    caption: >
+      In jwt mode, health is open and Prometheus on this port is refused.
+      Every other path needs an authenticated token. The converter reads the
+      service name from the token. This chain is stateless: there is no
+      session cookie. gateway-iam uses a different chain.
+
+  - id: service-claim
+    file: src/main/java/com/company/emailservice/config/ApiSecurityConfig.java
+    anchor: "private JwtAuthenticationToken serviceAuthentication(Jwt jwt)"
+    end: "return new JwtAuthenticationToken(jwt, List.of(), service);"
+    pad_before: 7
+    hold: 5.0
+    highlight:
+      - "getServiceNameClaim()"
+      - "token has no "
+      - "new JwtAuthenticationToken(jwt, List.of(), service)"
+    caption: >
+      The signature has already been checked. The configured claim, service_name
+      by default, must be a non-blank string. That string becomes the
+      authentication name. A missing or blank claim is 401, even though the
+      signature was valid.
+
+  - id: poll
+    file: src/main/java/com/company/emailservice/api/PollRateLimiter.java
+    anchor: ".limitForPeriod(settings.getPermitsPerPeriod())"
+    end: "Too many status polls. Wait and try again."
+    pad_before: 1
+    pad_after: 2
+    hold: 5.0
+    highlight:
+      - ".limitForPeriod(settings.getPermitsPerPeriod())"
+      - "timeoutDuration(Duration.ZERO)"
+      - "registry.rateLimiter(service)"
+      - "HttpStatus.TOO_MANY_REQUESTS"
+    caption: >
+      Each calling service has its own limiter. Permits are a fixed count per
+      refresh period, and the timeout is zero, so the thread does not wait.
+      A refusal is HTTP 429 with Retry-After set to that period. Template
+      routes do not call this method.

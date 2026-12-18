@@ -1,0 +1,101 @@
+id: one-event
+title: One event, end to end
+gif: 01-one-event.gif
+scenes:
+  - id: parse
+    file: src/main/java/com/company/emailservice/consumer/EmailEventProcessor.java
+    anchor: "IncomingEmail incoming = parser.parse(key, payload, sourceTopic);"
+    end: "EventMdc.clear();"
+    pad_before: 2
+    pad_after: 2
+    hold: 5.8
+    highlight:
+      - "parser.parse(key, payload, sourceTopic)"
+      - "EventMdc.put("
+      - "EventMdc.clear();"
+    caption: >
+      process parses the record and puts the event id, source service,
+      correlation id, and template id on the thread for logs. handle runs the
+      send. The finally block clears that map even when handle throws, so the
+      next record does not keep the previous ids.
+
+  - id: no-id
+    file: src/main/java/com/company/emailservice/consumer/EmailEventProcessor.java
+    anchor: "if (incoming.storageId() == null)"
+    end: "deadLetter(key, payload, headers, sourceTopic, failure);"
+    pad_after: 2
+    hold: 5.4
+    highlight:
+      - "if (incoming.storageId() == null)"
+      - "deadLetter(key, payload, headers, sourceTopic, failure);"
+      - "acknowledgment.acknowledge();"
+    caption: >
+      If the JSON has no usable event id, there is no status row to write.
+      The bytes are classified as a validation failure and published to the
+      dead letter topic. The offset is then committed, so a poison record
+      does not block the partition.
+
+  - id: permit
+    file: src/main/java/com/company/emailservice/consumer/EmailEventProcessor.java
+    anchor: "boolean reserved = false;"
+    end: "            } catch (SendPermitUnavailableException | BulkheadFullException ex) {"
+    pad_after: 3
+    hold: 5.8
+    highlight:
+      - "fairness.tryReserve(content.sourceService(), content.priority())"
+      - "defer(key, payload, sourceTopic, headers, acknowledgment, incoming);"
+      - "sender.ensureCapacity(content.priority());"
+      - "signals.refusedByBreaker();"
+    caption: >
+      A sendable event checks fairness before it takes a permit. Over the
+      share, defer parks it and returns. Otherwise ensureCapacity runs. An
+      open breaker, or no permit in time, throws. No row is written, and the
+      offset stays uncommitted so Kafka delivers the event again.
+
+  - id: claim-gate
+    file: src/main/java/com/company/emailservice/consumer/EmailEventProcessor.java
+    anchor: "Claimed claimed = statuses.claim(incoming.storageId(), incoming.sourceService(), incoming.correlationId());"
+    end: "if (!incoming.sendable())"
+    pad_after: 3
+    hold: 6.2
+    highlight:
+      - "statuses.claim(incoming.storageId()"
+      - "Claim.TERMINAL"
+      - "if (!incoming.sendable())"
+    caption: >
+      claim inserts a PENDING row, or finds the row already stored. SENT or
+      FAILED is terminal: commit the offset and return, with nothing rendered
+      or downloaded. An event that has an id but is not sendable is permanent.
+      It is dead-lettered and marked FAILED. No mail is sent.
+
+  - id: render-fetch
+    file: src/main/java/com/company/emailservice/consumer/EmailEventProcessor.java
+    anchor: "if (content.templateId() != null)"
+    end: "attachments.fetch(current.attachments(), current.sourceService())"
+    hold: 5.6
+    highlight:
+      - "templates.render("
+      - "sanitizer.sanitize(content.bodyHtml())"
+      - "attachments.fetch("
+    caption: >
+      Template mail renders the version named on the event. That HTML comes
+      back already sanitized. Full content skips rendering and sanitizes
+      bodyHtml only. Attachments are fetched after this, so a template
+      failure never calls S3. The download sits outside the circuit breaker.
+
+  - id: send-commit
+    file: src/main/java/com/company/emailservice/consumer/EmailEventProcessor.java
+    anchor: "sender.send(content, safeHtml, files, claimed.messageId());"
+    end: "statuses.markSent(content.eventId());"
+    pad_after: 2
+    hold: 5.8
+    highlight:
+      - "sender.send(content, safeHtml, files, claimed.messageId());"
+      - "attachments.delete(files);"
+      - "statuses.markSent(content.eventId());"
+      - "acknowledgment.acknowledge();"
+    caption: >
+      send passes the Message-ID stored on the row. Temp files are deleted
+      in finally, including when send throws. The row is marked SENT only
+      after that call returns, which is after the server accepts the message.
+      The offset is committed only after the update.
