@@ -1,0 +1,255 @@
+# Shared settings. Defaults match the design's "Limits and defaults" table and the
+# local docker-compose stack, so `local` mostly repeats them on purpose.
+spring:
+  application:
+    name: email-service
+  lifecycle:
+    # How long context close waits for listeners and the web server.
+    # Under the 60s ECS stop timeout, and longer than the listener timeout below.
+    timeout-per-shutdown-phase: 50s
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      group-id: email-service
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      # acks=all plus idempotence: a retry or dead-letter publish is not "done"
+      # until every in-sync replica has it, and a producer retry of that same send
+      # does not create a second copy. A crash after the ack and before the consumer
+      # commits can still publish once more. That is at-least-once, and it is visible.
+      acks: all
+      properties:
+        enable.idempotence: true
+        # Give up metadata waits quickly so a down broker redelivers the event
+        # instead of pinning the listener thread for a minute.
+        max.block.ms: 10000
+    listener:
+      ack-mode: manual_immediate
+      # Puts the consumer in a span and reads traceparent from the record headers.
+      observation-enabled: true
+      # On shutdown, wait this long for the current email to finish and commit.
+      # Our listener factories copy this; Boot does not apply it to factories we build.
+      shutdown-timeout: 45s
+    template:
+      # Writes traceparent on retry, dead-letter and republish records.
+      observation-enabled: true
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/emailservice}
+    username: ${DB_USER:emailservice}
+    password: ${DB_PASSWORD:emailservice}
+  flyway:
+    enabled: true
+  mvc:
+    problemdetails:
+      enabled: true
+
+server:
+  # SIGTERM stops accepting HTTP, then waits for the request in flight.
+  # The ECS stop timeout is 60s. The lifecycle phase below is shorter than that.
+  shutdown: graceful
+  error:
+    include-message: never
+    include-stacktrace: never
+    include-binding-errors: never
+
+# Health stays on the application port and does not look at the circuit breaker.
+# Prometheus is also registered, and the API chain refuses it. Scrapes use the
+# extra port email-service.observability.metrics-port, which the load balancer
+# does not route to.
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: false
+  tracing:
+    # 10 percent. At the full 50 emails per second that is about 5 traces a second.
+    # The local profile sets 1.0 so a single send shows up in Jaeger.
+    sampling:
+      probability: 0.1
+  otlp:
+    tracing:
+      # Jaeger on the compose stack. Override in production.
+      endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://localhost:4318/v1/traces}
+  cloudwatch:
+    metrics:
+      export:
+        # Off until the task role can publish. Set true to send the three alarm metrics.
+        enabled: false
+        # Namespace for email.circuit.breaker.open.value, email.dlt.count
+        # and email.send.failure.rate.value. Micrometer adds the suffix.
+        namespace: email-service
+logging:
+  # Production JSON. Boot's built-in logstash formatter. MDC and key-value pairs
+  # become fields on the object. No extra encoder library. The local profile
+  # turns this off so a laptop log stays one line a person can read.
+  structured:
+    format:
+      console: logstash
+
+email-service:
+  # One prefix. Listeners append -normal, -high and -retry.
+  # The task role allows this prefix with a wildcard.
+  consumer-group-prefix: email-service
+  kafka:
+    # Empty uses plaintext, which is local Kafka and the tests.
+    # msk-iam turns on SASL_SSL with the AWS MSK IAM login module.
+    # The msk-iam Spring profile does the same thing.
+    auth: ""
+  topics:
+    normal: email.events.normal
+    high: email.events.high
+    retry-30s: email.retry.30s
+    retry-5m: email.retry.5m
+    retry-1h: email.retry.1h
+    dlt: email.dlt
+  limits:
+    # 500 KB, counted in bytes. 500 * 1024, not 500,000.
+    max-body-bytes: 512000
+    max-recipients: 50
+    # 10 MB per file (also the schema maximum) and 17 MB per email.
+    # The mail server rejects a message over 25 MB as transmitted. Base64 and
+    # line breaks inflate attachments by about 37 percent, so 17825792 raw bytes
+    # stay under that limit. A larger raw total would go over it on the wire.
+    # Declared sizeBytes is checked here. The real object size is checked again at download.
+    max-attachment-bytes: 10485760
+    max-attachments-total-bytes: 17825792
+  attachments:
+    # Only this bucket may be named in an event. Another bucket is a permanent failure.
+    # Each publisher uploads under its own prefix: <sourceService>/.
+    bucket: email-attachments
+    # Region for the SDK. Default us-east-1. Credentials are the ECS task role.
+    # This file has no access key and no secret key.
+    region: us-east-1
+    # Empty in production. The local profile points this at LocalStack.
+    # An endpoint requires access-key and secret-key. Keys without an endpoint fail startup.
+    endpoint: ""
+    # Path-style URLs are for LocalStack. Real S3 uses virtual-hosted URLs. Default false.
+    path-style: false
+    access-key: ""
+    secret-key: ""
+    # Temp files the SMTP library reads. Crash leftovers named es-att-* are removed at startup.
+    temp-dir: ${java.io.tmpdir}/email-service-attachments
+    # One S3 call, including the body. A hang becomes a temporary failure. Default 30 seconds.
+    call-timeout: 30s
+  templates:
+    # How many immutable versions the render cache keeps. An entry is never stale.
+    # When full, the least recently used version is read from the database next time.
+    # Default 500. Unit: entries.
+    cache-size: 500
+    # Subject template and rendered subject, in characters. Default 500.
+    # A line break is rejected so the subject cannot start a second header.
+    max-subject-chars: 500
+    # Optional plain-text body, in bytes. Default 512000 (500 KB), the same cap as HTML.
+    max-text-bytes: 512000
+  smtp:
+    host: localhost
+    port: 1025
+    username: ""
+    password: ""
+    # Plain SMTP. Mailpit and GreenMail do not speak TLS. Set SMTP_TLS or SMTPS for a real server.
+    transport: SMTP
+    from-address: notification@companyname.com
+    # Blank uses the domain of from-address. The service writes Message-ID as
+    # <uuid@this-domain>, stores it on the status row at claim time, and reuses
+    # it on every retry. A value that is not a hostname fails startup.
+    message-id-domain: ""
+    connect-timeout: 5s
+    read-timeout: 10s
+    pool-claim-timeout: 10s
+    # Idle pooled connections are closed so a server that drops idle sockets does not leave dead ones behind.
+    pool-idle-timeout: 60s
+  retry:
+    # Delays are the design's backoff. Jitter is ±20% so a burst of failures does not
+    # retry in lockstep. Unknown failures get the same three hops, then the dead letter topic.
+    delay-30s: 30s
+    delay-5m: 5m
+    delay-1h: 1h
+    jitter-ratio: 0.2
+    max-unknown-attempts: 3
+  capacity:
+    # Static split. 4 instances: 12 emails/s and 5 connections. 3 instances: 16 and 6.
+    instances: 4
+    total-rate-per-second: 50
+    total-connections: 20
+  protection:
+    # Wait for a permit. Giving up leaves the event uncommitted. Unit: a duration.
+    permit-timeout: 1s
+    # Threads reading email.events.normal. Stay at or below that topic's partition count (12 locally).
+    listener-concurrency: 1
+    # Threads reading email.events.high. Stay at or below that topic's partition count (3 locally).
+    high-listener-concurrency: 1
+    # Percent of the sliding window. Three systemic failures in a row open the breaker.
+    failure-rate-threshold: 50
+    sliding-window-size: 10
+    minimum-number-of-calls: 3
+    open-wait: 30s
+    half-open-calls: 1
+  fairness:
+    # While another service has also sent in this window, each service may use
+    # this fraction of the instance's capacity (rate per second times the window).
+    # Past that, further events are deferred to email.retry.30s. They are not failed.
+    # A service alone in the window may use the whole capacity. 1.0 disables deferral.
+    # Default 0.5. High priority is never deferred.
+    default-share: 0.5
+    # How long the per-service send count is remembered. Default 1 minute.
+    window: 1m
+    # Optional per-service fractions that replace default-share. Empty unless set.
+    # shares:
+    #   billing-service: 0.8
+  security:
+    # jwt (default) or gateway-iam. Production sets gateway-iam. jwt with no
+    # issuer and no dev key refuses to start, so an unsigned token is never
+    # accepted by accident. gateway-iam does not decode a JWT.
+    mode: jwt
+    # Claim that names the calling service in jwt mode. A token without it is 401.
+    service-name-claim: service_name
+    # No dev-hmac-secret and no audience in this file. jwt mode in production
+    # would set spring.security.oauth2.resourceserver.jwt.issuer-uri and
+    # email-service.security.audience. The chosen production mode is gateway-iam,
+    # which uses the gateway secret and the caller list instead. Both are empty
+    # here. The secret is injected from Secrets Manager and is never given a value
+    # in this file.
+    gateway-secret: ""
+    iam-callers: []
+  api:
+    # 10 polls per second per calling service. Unused permits are not saved.
+    permits-per-period: 10
+    limit-refresh: 1s
+    default-page-size: 50
+    max-page-size: 100
+    # Longest from/to window on GET /emails/failures.
+    max-range: 7d
+  observability:
+    # Distinct sourceService metric tags. Past this, new names are tagged other.
+    # The name is publisher input, so an uncapped tag is an unbounded time series.
+    max-source-services: 50
+    # Empty disables SNS alerts. Production sets the topic ARN. Local uses LocalStack.
+    alert-topic-arn: ""
+    alert-endpoint: ""
+    alert-access-key: ""
+    alert-secret-key: ""
+    alert-region: us-east-1
+    # At most one dead-letter alert per window. The text is a count.
+    alert-window: 1m
+    # How often lag gauges are read from the broker.
+    lag-interval: 30s
+    lag-probe-enabled: true
+    # Prometheus scrape port. Not routed by the API load balancer.
+    metrics-port: 8081
+  retention:
+    # Rows whose updated_at is older than this are deleted, including old PENDING.
+    period: 30d
+    # Rows per delete statement. Unit: rows.
+    batch-size: 1000
+    # How often the expiry job runs, and how long it waits before the first run.
+    run-delay: 1h

@@ -1,0 +1,15 @@
+# Scrapes Prometheus itself and the app's metrics port on the host.
+# The API port does not serve /actuator/prometheus.
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+  # The app runs on the host. Metrics are on 8081, not the API port.
+  # host.docker.internal reaches the host from this container.
+  - job_name: email-service
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["host.docker.internal:8081"]

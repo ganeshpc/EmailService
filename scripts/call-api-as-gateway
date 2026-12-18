@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+# Calls the local API the way API Gateway would, after SigV4.
+#
+# The app must be running with email-service.security.mode=gateway-iam.
+# This script does not sign the request. It only adds the two headers the
+# gateway's parameter mapping adds:
+#   x-email-caller-arn      the role ARN you pass (use the assumed-role form
+#                           the gateway puts in $context.identity.userArn)
+#   x-email-gateway-secret  $EMAILSERVICE_SECURITY_GATEWAYSECRET
+#
+# The secret is not stored in the repo. Export the same value the app was
+# started with. To see a 401, export a different value for one call. The app
+# process keeps the secret it was started with.
+#
+# Usage, from the repo root:
+#   scripts/call-api-as-gateway <roleArn> <METHOD> <path> [body-file]
+#
+# path is the path and optional query, for example /emails/sample-full-content-1/status.
+# body-file is sent as application/json.
+# EMAIL_SERVICE_URL overrides the default http://localhost:8080.
+#
+# Prints the HTTP status and the body. Requires Python 3.
+
+import os
+import sys
+import urllib.error
+import urllib.request
+
+
+def main() -> None:
+    if len(sys.argv) not in (4, 5):
+        sys.stderr.write(
+            "usage: scripts/call-api-as-gateway <roleArn> <METHOD> <path> [body-file]\n"
+        )
+        sys.exit(2)
+    role_arn, method, path = sys.argv[1], sys.argv[2].upper(), sys.argv[3]
+    body = None
+    if len(sys.argv) == 5:
+        with open(sys.argv[4], "rb") as handle:
+            body = handle.read()
+    secret = os.environ.get("EMAILSERVICE_SECURITY_GATEWAYSECRET", "")
+    if len(secret) < 32:
+        sys.stderr.write(
+            "Set EMAILSERVICE_SECURITY_GATEWAYSECRET to the secret the app was started with "
+            "(at least 32 characters). This script does not have a default.\n"
+        )
+        sys.exit(2)
+    base = os.environ.get("EMAIL_SERVICE_URL", "http://localhost:8080").rstrip("/")
+    if not path.startswith("/"):
+        path = "/" + path
+    request = urllib.request.Request(
+        base + path,
+        data=body,
+        method=method,
+        headers={
+            "x-email-caller-arn": role_arn,
+            "x-email-gateway-secret": secret,
+        },
+    )
+    if body is not None:
+        request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request) as response:
+            print_result(response.status, response.read())
+    except urllib.error.HTTPError as error:
+        print_result(error.code, error.read())
+
+
+def print_result(status: int, payload: bytes) -> None:
+    sys.stdout.write(f"HTTP {status}\n")
+    sys.stdout.write(payload.decode("utf-8"))
+    if payload and not payload.endswith(b"\n"):
+        sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()

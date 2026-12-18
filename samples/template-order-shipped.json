@@ -1,0 +1,15 @@
+{
+  "eventId": "7d1c2f0e-4a1b-4c55-9d3e-0b6f2a9e1c11",
+  "sourceService": "order-service",
+  "schemaVersion": 1,
+  "correlationId": "order-1042",
+  "priority": "normal",
+  "to": ["ganesh@example.com"],
+  "templateId": "order-shipped",
+  "templateVersion": 1,
+  "data": {
+    "orderNumber": "1042",
+    "name": "Ganesh",
+    "trackingLink": "https://example.com/track/1042"
+  }
+}

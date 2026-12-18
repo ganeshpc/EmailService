@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Publishes one event JSON file to Kafka. The message key is the event id, so a
+# redelivery stays on the same partition as the first attempt.
+#
+# Usage, from the repo root or anywhere:
+#   scripts/publish samples/full-content-valid.json
+#   scripts/publish samples/invalid-missing-to.json email.events.normal
+#
+# Requires docker compose (the local Kafka) and python3. Does not require jq.
+
+set -euo pipefail
+
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+  echo "usage: scripts/publish <event.json> [topic]" >&2
+  exit 1
+fi
+
+FILE=$1
+TOPIC=${2:-email.events.normal}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+
+if [[ ! -f "$FILE" ]]; then
+  echo "no such file: $FILE" >&2
+  exit 1
+fi
+
+# Compact JSON has no raw tab, so a tab can separate the key from the value.
+# Kafka's console producer treats that tab as the key separator.
+# The helper prints the id and the payload on separate lines; read them apart
+# so a space inside the JSON is not treated as a shell field split.
+{
+  read -r EVENT_ID
+  read -r PAYLOAD
+} < <(python3 - "$FILE" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+event_id = doc.get("eventId")
+if not isinstance(event_id, str) or not event_id:
+    sys.exit("event file has no string eventId")
+payload = json.dumps(doc, separators=(",", ":"), ensure_ascii=False)
+print(event_id)
+print(payload)
+PY
+)
+
+cd "$ROOT"
+printf '%s\t%s\n' "$EVENT_ID" "$PAYLOAD" | docker compose exec -T kafka \
+  /opt/kafka/bin/kafka-console-producer.sh \
+  --bootstrap-server localhost:9092 \
+  --topic "$TOPIC" \
+  --reader-property parse.key=true \
+  --reader-property "key.separator=$(printf '\t')"
+
+echo "published $EVENT_ID to $TOPIC"
