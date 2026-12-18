@@ -1,0 +1,121 @@
+id: protection
+title: Permits, breaker, fairness
+gif: 04-protection.gif
+scenes:
+  - id: ensure-capacity
+    file: src/main/java/com/company/emailservice/send/ProtectedSend.java
+    anchor: "public void ensureCapacity(String priority)"
+    end: 'throw new SendPermitUnavailableException("no send permit within "'
+    pad_after: 1
+    hold: 5.2
+    highlight:
+      - "CircuitBreaker.State.OPEN"
+      - "CallNotPermittedException.createCallNotPermittedException"
+      - "permits.acquire(priority, timeout)"
+      - "SendPermitUnavailableException"
+    caption: >
+      This runs before a status row is inserted. OPEN throws
+      CallNotPermittedException and does not call SMTP. Otherwise the gate
+      waits up to the permit timeout. No permit throws
+      SendPermitUnavailableException. The processor writes no row and leaves
+      the offset uncommitted.
+
+  - id: dispatch
+    file: src/main/java/com/company/emailservice/send/PriorityPermitGate.java
+    anchor: "if (!limiter.acquirePermission())"
+    end: "waiter = poll(normal);"
+    pad_after: 4
+    hold: 5.2
+    highlight:
+      - "limiter.acquirePermission()"
+      - "poll(high)"
+      - "poll(normal)"
+    caption: >
+      The dispatcher is the only caller of the rate limiter. A permit goes to
+      the high waiter that has waited longest. If no high mail is waiting, it
+      goes to the oldest normal waiter. High does not hold permits it is not
+      already waiting for.
+
+  - id: limits
+    file: src/main/java/com/company/emailservice/send/ProtectedSend.java
+    anchor: ".limitForPeriod(plan.ratePerSecond())"
+    end: ".maxConcurrentCalls(plan.connections())"
+    pad_before: 1
+    pad_after: 2
+    hold: 5.2
+    highlight:
+      - ".limitForPeriod(plan.ratePerSecond())"
+      - "Duration.ofSeconds(1)"
+      - "new PriorityPermitGate(rateLimiter)"
+      - ".maxConcurrentCalls(plan.connections())"
+    caption: >
+      The limiter grants this instance's rate once per second and does not
+      keep unused permits. Only the gate calls it. The bulkhead allows that
+      many concurrent calls, using this instance's connection count, and a
+      caller that cannot enter within the permit timeout is refused.
+
+  - id: pool
+    file: src/main/java/com/company/emailservice/config/MailerConfig.java
+    anchor: "Core size 0:"
+    end: ".withConnectionPoolMaxSize(plan.connections())"
+    pad_after: 2
+    hold: 4.8
+    highlight:
+      - ".withConnectionPoolCoreSize(0)"
+      - ".withConnectionPoolMaxSize(plan.connections())"
+    caption: >
+      The SMTP pool's maximum size is the same connection count the bulkhead
+      uses. Core size is 0, so connections are not kept open while nothing is
+      sending. A burst reuses sockets up to that cap instead of opening more
+      than this process was given.
+
+  - id: breaker
+    file: src/main/java/com/company/emailservice/send/ProtectedSend.java
+    anchor: "if (to == CircuitBreaker.State.OPEN)"
+    end: 'circuit breaker {}; resuming the normal and high listeners'
+    pad_before: 2
+    pad_after: 2
+    hold: 5.2
+    highlight:
+      - "CircuitBreaker.State.OPEN"
+      - "pauseListeners(true)"
+      - "alerts.breakerClosed()"
+      - 'resuming the normal and high listeners", to'
+    caption: >
+      OPEN pauses the normal listener and the high listener, and sends the
+      open alert. Events wait on the main topics. CLOSED resumes both and
+      sends the close alert. Any other state, including half-open, resumes
+      both. The retry listener is not paused here.
+
+  - id: fairness
+    file: src/main/java/com/company/emailservice/send/ServiceFairness.java
+    anchor: "public boolean tryReserve(String sourceService, String priority)"
+    end: "hold.set(new Hold(service, bucket));"
+    pad_after: 2
+    hold: 5.4
+    highlight:
+      - '"high".equals(priority)'
+      - "limitFor(service)"
+      - "counts.put(service, used + 1)"
+    caption: >
+      High priority returns true and does not change the counts. Normal mail
+      returns false at the limit, and the processor defers it instead of
+      failing it. Under the limit the count increments. Alone, that limit is
+      the whole capacity; a second service turns on the share.
+
+  - id: defer
+    file: src/main/java/com/company/emailservice/consumer/EmailEventProcessor.java
+    anchor: "private void defer("
+    end: "signals.deferred(retryTopic);"
+    pad_after: 1
+    hold: 5.2
+    highlight:
+      - "statuses.claim(incoming.storageId()"
+      - "Claim.TERMINAL"
+      - "publishDeferral("
+      - "signals.deferred(retryTopic);"
+    caption: >
+      defer claims the PENDING row, or keeps one already there. A terminal
+      row just commits. Otherwise publishDeferral sends the original JSON to
+      the 30-second topic as a fairness deferral and does not increase the
+      attempt. The offset is committed. This thread does not sleep.

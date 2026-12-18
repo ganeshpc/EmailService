@@ -71,6 +71,46 @@ One event moves through [`EmailEventProcessor`](src/main/java/com/company/emails
 
 A validation or template failure is `FAILED` and is published to `email.dlt`. No mail is sent. The offset is committed only after that publish is acknowledged and the row is updated.
 
+## Code walkthrough
+
+Six short recordings of the source, in the order one email event moves through the code. Each frame is the file as it is in this repository, with the lines under discussion marked. Rebuild them with [scripts/walkthrough/README.md](scripts/walkthrough/README.md).
+
+### One event, end to end
+
+![One event through EmailEventProcessor](docs/walkthrough/01-one-event.gif)
+
+Validate, then fairness, a permit, the claim, render or sanitize, attachments, send, and only then mark the row SENT and commit the offset. The flow is [`EmailEventProcessor`](src/main/java/com/company/emailservice/consumer/EmailEventProcessor.java).
+
+### The PENDING claim
+
+![The PENDING claim and the stored Message-ID](docs/walkthrough/02-dedupe.gif)
+
+One insert wins per event id. A later delivery reuses the Message-ID stored on that row. [`Claim`](src/main/java/com/company/emailservice/status/Claim.java), [`SendStatusRepository`](src/main/java/com/company/emailservice/status/SendStatusRepository.java), and [`MessageIds`](src/main/java/com/company/emailservice/status/MessageIds.java).
+
+### Failures, retries, and the dead letter topic
+
+![Failure classification, retry topics, and the dead letter topic](docs/walkthrough/03-failures.gif)
+
+A 4xx waits on the retry topics. A 5xx or a validation failure goes to `email.dlt`. A database or Kafka failure is not dead-lettered. [`EmailEventProcessor`](src/main/java/com/company/emailservice/consumer/EmailEventProcessor.java), [`FailureClassifier`](src/main/java/com/company/emailservice/failure/FailureClassifier.java), [`RetrySchedule`](src/main/java/com/company/emailservice/failure/RetrySchedule.java), and [`RetryListener`](src/main/java/com/company/emailservice/failure/RetryListener.java).
+
+### Permits, the breaker, and fairness
+
+![Permit gate, rate limiter, bulkhead, circuit breaker, and fairness](docs/walkthrough/04-protection.gif)
+
+High mail takes the next permit. The bulkhead and the SMTP pool share one connection cap. An open breaker pauses both main listeners. Over a publisher's share, the event is deferred, not failed. [`ProtectedSend`](src/main/java/com/company/emailservice/send/ProtectedSend.java), [`PriorityPermitGate`](src/main/java/com/company/emailservice/send/PriorityPermitGate.java), [`MailerConfig`](src/main/java/com/company/emailservice/config/MailerConfig.java), and [`ServiceFairness`](src/main/java/com/company/emailservice/send/ServiceFairness.java).
+
+### Template versions
+
+![Immutable template versions, rendering, escaping, and sanitizing](docs/walkthrough/05-templates.gif)
+
+A version is inserted, never updated. The owner row is locked so two registrations cannot take the same number. `{{name}}` is escaped, and the sanitizer is a separate step. [`TemplateRepository`](src/main/java/com/company/emailservice/template/TemplateRepository.java), [`TemplateRenderer`](src/main/java/com/company/emailservice/template/TemplateRenderer.java), [`TemplateEngine`](src/main/java/com/company/emailservice/template/TemplateEngine.java), and [`HtmlBodySanitizer`](src/main/java/com/company/emailservice/event/HtmlBodySanitizer.java).
+
+### Attachments and the status API
+
+![Attachment claim checks and status API authentication](docs/walkthrough/06-attachments-status.gif)
+
+The event carries an S3 reference, and the key has to stay under the publisher's prefix. Callers see only their own rows, with a dev JWT or the API Gateway headers. [`AttachmentStore`](src/main/java/com/company/emailservice/attachment/AttachmentStore.java), [`StatusController`](src/main/java/com/company/emailservice/api/StatusController.java), [`PollRateLimiter`](src/main/java/com/company/emailservice/api/PollRateLimiter.java), [`GatewayIamFilter`](src/main/java/com/company/emailservice/config/GatewayIamFilter.java), and [`ApiSecurityConfig`](src/main/java/com/company/emailservice/config/ApiSecurityConfig.java).
+
 ## Quick start
 
 Prerequisites: Java 21, Docker with Compose, and Python 3 (the publish and token scripts use it). The Maven wrapper is in the repo (`./mvnw`), so a separate Maven install is optional.
@@ -755,6 +795,7 @@ docker compose exec -T postgres \
 ## Where to read next
 
 - [docs/concepts.md](docs/concepts.md) explains each mechanism in plain words and points at the class that implements it.
+- The [code walkthrough](#code-walkthrough) is six short recordings of the source, in the order one event moves through it.
 - [docs/configuration.md](docs/configuration.md) is the production environment-variable list, MSK IAM, and SMTP TLS.
 - [docs/deployment.md](docs/deployment.md) is how the service is stood up on AWS.
 - [docs/design.md](docs/design.md) is the design the service was built from, including the limits table and the event schema.

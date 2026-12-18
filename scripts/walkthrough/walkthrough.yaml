@@ -1,0 +1,7 @@
+topics:
+  - topics/01-one-event.yaml
+  - topics/02-dedupe.yaml
+  - topics/03-failures.yaml
+  - topics/04-protection.yaml
+  - topics/05-templates.yaml
+  - topics/06-attachments-status.yaml

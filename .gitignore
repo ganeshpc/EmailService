@@ -7,3 +7,7 @@ target/
 .vscode/
 .DS_Store
 *.log
+.venv/
+.scratch/
+__pycache__/
+*.pyc
